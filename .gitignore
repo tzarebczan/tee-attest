@@ -1,0 +1,9 @@
+node_modules
+dist
+target
+__pycache__
+.venv
+*.egg-info
+.env
+*.pins.json
+out

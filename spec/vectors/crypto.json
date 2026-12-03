@@ -1,0 +1,53 @@
+{
+  "description": "secp256k1 helpers. e2ee ciphertexts are sealed TO `recipient_secret`'s public key; decrypting with it must give `plaintext`. Fresh randomness means you cannot reproduce ciphertexts, only open them.",
+  "eth_address": [
+    {
+      "public_key": "044e3b81af9c2234cad09d679ce6035ed1392347ce64ce405f5dcd36228a25de6e47fd35c4215d1edf53e6f83de344615ce719bdb0fd878f6ed76f06dd277956de",
+      "address": "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23"
+    },
+    {
+      "public_key": "4e3b81af9c2234cad09d679ce6035ed1392347ce64ce405f5dcd36228a25de6e47fd35c4215d1edf53e6f83de344615ce719bdb0fd878f6ed76f06dd277956de",
+      "address": "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23"
+    }
+  ],
+  "eip191": [
+    {
+      "text": "Qwen/Qwen3.8-27B:aa:bb",
+      "signature": "6938eb210dcc14b4dd466205100fce1d7db03b93a891792857521a46fd06943b50c8073dc440f66c72bcf3c73f887b83ea5500ade840803c2a40ae90cfbaa98d1c",
+      "signer": "0x2c7536e3605d9c16a7a3d7b1898e529396a65c23"
+    }
+  ],
+  "e2ee": [
+    {
+      "codec": "dstack-v1",
+      "recipient_secret": "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+      "aad_hex": "",
+      "plaintext": "hello enclave",
+      "ciphertext": "0425a2f0b5ca6674f582f8685336b2577e704e47339ebf2dbc831300983471253c7038777b2809196ebe4206defbedff740333eaa676231078cf8bacb8332c9355ff89510a8487c6fbb41901d8209ade5cf3c2f10a24be359cd0178069b642aa9e45777a89ec9c0f4a1a"
+    },
+    {
+      "codec": "dstack-v1",
+      "recipient_secret": "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+      "aad_hex": "",
+      "plaintext": "ünïcødé ✓",
+      "ciphertext": "04bbd72aeebd706c9f60de32a0758c4b78e0f8fbb774ef6833b600cf23ef8968e1b58ac01082356b74d8e7db7ebcf1b9cef5fd1cfde07d53078089a57457121039c194ca5db58319c5d1f41b9600999ecd4b6c9ff17e9adf91ad45f0ca914953a845cfff142445a7d3623e69"
+    },
+    {
+      "codec": "nearai-v3",
+      "recipient_secret": "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+      "client_public_key": "044646ae5047316b4230d0086c8acec687f00b1cd9d1dc634f6cb358ac0a9a8ffffe77b4dd0a4bfb95851f3b7355c781dd60f8418fc8a65d14907aff47c903a559",
+      "field": "messages[].content",
+      "aad_hex": "6e65617261692d653265652d726571756573742d763301044646ae5047316b4230d0086c8acec687f00b1cd9d1dc634f6cb358ac0a9a8ffffe77b4dd0a4bfb95851f3b7355c781dd60f8418fc8a65d14907aff47c903a559006d657373616765735b5d2e636f6e74656e74",
+      "plaintext": "hello v3",
+      "ciphertext": "049a791a27cf165787f4f057e021235b7557dc360fe30da1a5df7663a23514410c51b63d9a7a724ea1c18c1eb6b33b9edbb54df056ad8ec9f07d1863b9ca3becdfee2081945da01ec3038365b061416dfd392bc7430b30e97de2fc7183bfbd86a758de9fab"
+    }
+  ],
+  "e2ee_must_fail": [
+    {
+      "why": "wrong aad",
+      "recipient_secret": "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+      "aad_hex": "6e65617261692d653265652d726571756573742d763301044646ae5047316b4230d0086c8acec687f00b1cd9d1dc634f6cb358ac0a9a8ffffe77b4dd0a4bfb95851f3b7355c781dd60f8418fc8a65d14907aff47c903a559",
+      "ciphertext": "04b82b490f8e589efe480d71b93718f2e05c55eca4e73fbb6cce72981cc4c234374fe78aa0616523bd77e9a844f22f0921f823d8d922d3703e700f6b127fd69ce09e36f3aed7f4bea20ec89c150d71f95b37414c5d78ecba39eadd3deb7d"
+    }
+  ]
+}

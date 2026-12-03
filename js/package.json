@@ -1,0 +1,57 @@
+{
+  "name": "@tzarebczan/tee-attest",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Verify confidential-inference enclaves yourself (Intel TDX + NVIDIA GPU, dstack), pin what you saw, seal prompts to the attested key, and check the enclave's signature on every reply. Node and browser. NEAR AI Cloud and Venice built in; other providers plug in.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./node": {
+      "types": "./src/node.ts",
+      "default": "./src/node.ts"
+    }
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p .",
+    "test": "vitest run",
+    "test:browser": "node e2e/browser.ts",
+    "e2e": "node e2e/live.ts",
+    "check": "pnpm typecheck && pnpm test"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^1.3.0",
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0",
+    "@phala/dcap-qvl": "0.7.1",
+    "eventsource-parser": "3.1.1",
+    "jose": "^6.2.13"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "playwright-core": "^1.55.0",
+    "typescript": "^5.9.0",
+    "undici": "^7.30.0",
+    "vitest": "^3.2.0"
+  },
+  "peerDependencies": {
+    "undici": ">=7"
+  },
+  "peerDependenciesMeta": {
+    "undici": {
+      "optional": true
+    }
+  }
+}

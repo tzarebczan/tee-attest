@@ -1,0 +1,156 @@
+// The Attestor: fresh nonce, every check on every enclave, measurement policy,
+// and a short-lived cache with single flight. It never sends a prompt.
+
+import { AttestationRejected } from "./errors.ts";
+import { type Check, DEFAULT_POLICY, type Policy, type RawReport, type Role, type VerifiedEnclave, verifyEnclave } from "./enclave.ts";
+import { freshNonce } from "./hex.ts";
+import { judgeMeasurements, type MeasurementPolicy, memoryPins, type PinStore } from "./pins.ts";
+import type { Provider } from "./providers/types.ts";
+import { defaultVerifiers, type Verifiers } from "./verifiers.ts";
+
+export interface Attestation {
+  readonly provider: string;
+  readonly model: string;
+  readonly nonce: string;
+  readonly verifiedAt: string;
+  readonly gateway?: VerifiedEnclave;
+  readonly models: readonly VerifiedEnclave[];
+  /** Enclaves that passed. Only these are encrypted to or accepted as signers. */
+  readonly trusted: readonly VerifiedEnclave[];
+}
+
+export type Receipt =
+  | { kind: "attestation"; at: string; ok: boolean; provider: string; model: string; nonce: string; failures: readonly string[]; report: string }
+  | {
+      kind: "reply";
+      at: string;
+      ok: boolean;
+      provider: string;
+      model: string;
+      responseId?: string;
+      binding: "exact" | "signer" | "none";
+      signer?: string;
+      requestHash?: string;
+      responseHash?: string;
+      detail: string;
+    };
+
+export interface AttestorOptions {
+  verifiers?: Verifiers;
+  policy?: Partial<Policy>;
+  measurements?: MeasurementPolicy;
+  /** `fetch` used for evidence. Defaults to the global one. */
+  fetch?: typeof globalThis.fetch;
+  onReceipt?: (receipt: Receipt) => void;
+  /** Ask the TLS-binding question for gateways (needs `verifiers.tlsSpki`, i.e. Node). Default: when tlsSpki exists. */
+  observeGatewayTls?: boolean;
+}
+
+export function formatAttestation(a: Pick<Attestation, "provider" | "model" | "nonce" | "gateway" | "models">, ok: boolean): string {
+  const lines = [`${a.provider} ${a.model}: ${ok ? "VERIFIED" : "REJECTED"}  (nonce ${a.nonce.slice(0, 16)}…)`];
+  for (const e of [...(a.gateway ? [a.gateway] : []), ...a.models]) {
+    lines.push(`  ${e.role} ${e.signingAddress}  compose ${e.measurements.composeHash.slice(0, 16)}  ${e.ok ? "ok" : "REJECTED"}`);
+    for (const c of e.checks) lines.push(`    ${c.ok ? "pass" : c.optional ? "skip" : "FAIL"}  ${c.name.padEnd(15)} ${c.detail}`);
+  }
+  return lines.join("\n");
+}
+
+export class Attestor {
+  readonly verifiers: Verifiers;
+  readonly policy: Policy;
+  readonly #measurements: MeasurementPolicy;
+  readonly #pins: PinStore | undefined;
+  readonly #fetch: typeof globalThis.fetch;
+  readonly #onReceipt: ((receipt: Receipt) => void) | undefined;
+  readonly #observeTls: boolean;
+  readonly #cache = new Map<string, { at: number; value: Attestation }>();
+  readonly #inflight = new Map<string, Promise<Attestation>>();
+
+  constructor(options: AttestorOptions = {}) {
+    this.verifiers = options.verifiers ?? defaultVerifiers();
+    this.policy = { ...DEFAULT_POLICY, ...options.policy };
+    this.#measurements = options.measurements ?? {};
+    this.#pins = this.#measurements.pins === false ? undefined : (this.#measurements.pins ?? memoryPins());
+    this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#onReceipt = options.onReceipt;
+    this.#observeTls = options.observeGatewayTls ?? this.verifiers.tlsSpki !== undefined;
+  }
+
+  receipt(receipt: Receipt): void {
+    try {
+      this.#onReceipt?.(receipt);
+    } catch {
+      // A receipt sink's failure is not a verdict.
+    }
+  }
+
+  /** Verify now, with a fresh nonce. Resolves only when the gateway (if any) and at least one model enclave pass. */
+  async attest(provider: Provider, model: string): Promise<Attestation> {
+    const nonce = freshNonce();
+    const evidence = await provider.fetchEvidence(model, nonce, this.#fetch);
+    const verify = (role: Role, raw: RawReport) =>
+      verifyEnclave(
+        raw,
+        { role, nonce, ...(role === "gateway" && this.#observeTls && provider.gatewayTlsHost ? { tlsHost: provider.gatewayTlsHost } : {}) },
+        this.verifiers,
+        this.policy,
+      );
+    const [gateway, models] = await Promise.all([
+      evidence.gateway ? verify("gateway", evidence.gateway) : Promise.resolve(undefined),
+      Promise.all(evidence.models.map((raw) => verify("model", raw))),
+    ]);
+    const all = [...(gateway ? [gateway] : []), ...models];
+    const passing = all.filter((e) => e.ok);
+    const verdicts = await judgeMeasurements(this.#measurements, this.#pins, provider.id, model, passing);
+    const judged = new Map(passing.map((e, i) => [e, verdicts[i]!]));
+    const withMeasurements = (e: VerifiedEnclave): VerifiedEnclave => {
+      const verdict = judged.get(e);
+      if (!verdict) return e;
+      const check: Check = { name: "measurements", ok: verdict.ok, detail: verdict.detail };
+      return { ...e, checks: [...e.checks, check], ok: verdict.ok };
+    };
+    const finalGateway = gateway ? withMeasurements(gateway) : undefined;
+    const finalModels = models.map(withMeasurements);
+    const trusted = [...(finalGateway ? [finalGateway] : []), ...finalModels].filter((e) => e.ok);
+    // A gateway that is present must pass; models need at least one passing replica.
+    const ok = (finalGateway?.ok ?? true) && finalModels.some((e) => e.ok);
+    const summary = { provider: provider.id, model, nonce, ...(finalGateway ? { gateway: finalGateway } : {}), models: finalModels };
+    const report = formatAttestation(summary, ok);
+    const at = new Date().toISOString();
+    if (!ok) {
+      const failures = [...(finalGateway ? [finalGateway] : []), ...finalModels].flatMap((e) =>
+        e.checks.filter((c) => !c.ok && !c.optional).map((c) => `${e.role} ${e.signingAddress}: ${c.name}: ${c.detail}`),
+      );
+      if (finalModels.length === 0) failures.push("the provider returned no model enclave evidence");
+      const changed = failures.length > 0 && failures.every((f) => f.includes(": measurements: "));
+      this.receipt({ kind: "attestation", at, ok, provider: provider.id, model, nonce, failures, report });
+      throw new AttestationRejected(provider.id, model, failures, report, changed ? "measurements_changed" : "attestation_rejected");
+    }
+    this.receipt({ kind: "attestation", at, ok, provider: provider.id, model, nonce, failures: [], report });
+    return { ...summary, verifiedAt: at, trusted };
+  }
+
+  /** As `attest`, reusing a passing result younger than `ttlMs`. Concurrent callers share one check. Rejections are never cached. */
+  async attestCached(provider: Provider, model: string, ttlMs: number): Promise<Attestation> {
+    const key = `${provider.id}:${provider.baseUrl}:${model}`;
+    const hit = this.#cache.get(key);
+    if (hit && Date.now() - hit.at < ttlMs) return hit.value;
+    let running = this.#inflight.get(key);
+    if (!running) {
+      running = this.attest(provider, model)
+        .then((value) => {
+          this.#cache.set(key, { at: Date.now(), value });
+          return value;
+        })
+        .finally(() => this.#inflight.delete(key));
+      this.#inflight.set(key, running);
+    }
+    return running;
+  }
+
+  /** Forget cached results (e.g. after a reply failed its signature check). */
+  invalidate(provider?: Provider, model?: string): void {
+    if (!provider) this.#cache.clear();
+    else this.#cache.delete(`${provider.id}:${provider.baseUrl}:${model}`);
+  }
+}
