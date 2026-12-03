@@ -77,8 +77,20 @@ Against the live providers, Intel PCS and NVIDIA NRAS:
 - **Browser** (`js/e2e/browser.ts`, Chromium): full Intel and NVIDIA verification in the
   page through the bundled relay, e2ee chat with `exact` binding; the prompt crossed the
   proxy only sealed.
-- **Python / Rust / Go**: each passes the shared vectors and its own live run; see each
-  package's README.
+- **Python / Rust / Go**: each passes the shared vectors and its own fake-enclave suite,
+  and its own live run gives the same result as Node (7 passed, Venice chat skipped):
+
+| | unit + vector tests | live run |
+|---|---|---|
+| js | 53 (`pnpm test`) | `node --env-file=.env e2e/live.ts`, `e2e/browser.ts` |
+| python | 72 (`uv run pytest`) | `uv run python e2e/live.py` |
+| rust | 43 (`cargo test`) | `cargo run --example live` |
+| go | 53 (`go test ./...`) | `go run ./cmd/live` |
+
+Per-language notes: Python is async-only (httpx; works as an `AsyncOpenAI` transport).
+Go uses a main-branch pseudo-version of `google/go-tdx-guest` (the released v0.3.1 cannot
+report a non-UpToDate TCB status to a policy). Python, Rust and Go refuse tools on Venice's
+`dstack-v1` wire; only JS has the tools-in-text shim.
 
 ## Ideas taken from other projects
 

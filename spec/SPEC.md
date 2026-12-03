@@ -244,7 +244,11 @@ before attestation succeeds. Every attestation and reply check emits a **receipt
 `evidence_unavailable` (retryable by status), `evidence_malformed`,
 `verifier_unavailable` (retryable), `attestation_rejected`, `measurements_changed`,
 `signature_unavailable`, `signature_mismatch`, `e2ee_failed`, `reply_unsealed`,
-`transport_stopped`, `unsupported_request`.
+`transport_stopped`, `unsupported_request`, `network_error` (the inference request itself
+failed: DNS, connect, TLS; a TLS pin mismatch is reported here and is not retryable).
+
+Pin files are JSON `{ "<key>": [ { "mr_td", "compose_hash", "os_image_hash", "pinned_at" } ] }`;
+readers also accept the camelCase spellings written by early versions.
 
 ## 12. Vectors
 

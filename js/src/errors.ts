@@ -14,7 +14,8 @@ export type ErrorCode =
   | "e2ee_failed"
   | "reply_unsealed"
   | "transport_stopped"
-  | "unsupported_request";
+  | "unsupported_request"
+  | "network_error";
 
 export class TeeError extends Error {
   readonly code: ErrorCode;

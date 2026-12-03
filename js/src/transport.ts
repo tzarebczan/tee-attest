@@ -287,7 +287,13 @@ export function createAttestedFetch(options: AttestedFetchOptions): AttestedFetc
     }
 
     const requestHash = sha256Hex(body);
-    const response = await sendWith(url.href, { method: "POST", headers, body, ...(init.signal ? { signal: init.signal } : {}) });
+    let response: Response;
+    try {
+      response = await sendWith(url.href, { method: "POST", headers, body, ...(init.signal ? { signal: init.signal } : {}) });
+    } catch (cause) {
+      const pin = `${String(cause)} ${String((cause as { cause?: unknown })?.cause ?? "")}`.includes("TLS_PIN_MISMATCH");
+      throw new TeeError("network_error", pin ? "TLS_PIN_MISMATCH: the server's key is not the one the gateway attested" : `the inference request failed: ${String(cause)}`, { retryable: !pin, cause });
+    }
     if (!response.ok || !response.body) return response;
     const keep = { status: response.status, statusText: response.statusText };
 
