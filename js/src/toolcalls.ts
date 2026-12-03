@@ -1,5 +1,4 @@
-// Tool calling over an end-to-end encrypted channel. Ported from desk-v2 (itself
-// from zstack tee-attest ToolCalls.ts).
+// Tool calling over an end-to-end encrypted channel.
 //
 // Behind Venice E2EE the provider cannot read the model's output, so it cannot
 // turn the model's tool-call text into OpenAI `tool_calls`. The model writes

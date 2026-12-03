@@ -15,18 +15,15 @@ Python 3.11+.
 
 ## Install
 
-The repository is private, so install from Git over SSH, pinned to a commit:
+Install from GitHub, pinned to a commit you reviewed:
 
 ```sh
-uv add "tee-attest @ git+ssh://git@github.com/tzarebczan/tee-attest.git@<commit>#subdirectory=python"
+uv add "tee-attest @ git+https://github.com/tzarebczan/tee-attest.git@<commit>#subdirectory=python"
 uv add openai   # only if you use the OpenAI SDK example below
 ```
 
-Replace `<commit>` with a full commit hash. uv runs `git` for this, so `git` must be able to
-reach the repository: an SSH key loaded in your agent that GitHub accepts
-(`ssh -T git@github.com` should greet you), or a credential helper for HTTPS
-(`gh auth setup-git`, then use `git+https://github.com/...`). From a checkout of this
-repository, `uv pip install ./python` from the repository root works too.
+Replace `<commit>` with a full commit hash. From a checkout of this repository,
+`uv pip install ./python` from the repository root works too.
 
 Dependencies: `dcap-qvl` (Phala's Rust Intel DCAP verifier, Python bindings), `cryptography`
 (secp256k1 ECDH, HKDF, AES-GCM, X.509), `pycryptodome` (keccak-256), `PyJWT[crypto]`

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Verify confidential-inference enclaves yourself (Intel TDX + NVIDIA GPU, dstack), pin what you saw, seal prompts to the attested key, and check the enclave's signature on every reply. Node and browser. NEAR AI Cloud and Venice built in; other providers plug in.",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.18"

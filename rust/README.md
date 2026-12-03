@@ -15,12 +15,10 @@ conformance vectors in `spec/vectors/` run as part of `cargo test`.
 
 ## Install
 
-The repository is private. Pin a commit and let Cargo fetch it with your own Git credentials
-(`CARGO_NET_GIT_FETCH_WITH_CLI=true` makes Cargo use the `git` CLI, so your SSH agent or
-credential helper is used; see Cargo's [Git authentication](https://doc.rust-lang.org/cargo/appendix/git-authentication.html)):
+Pin a commit you reviewed:
 
 ```sh
-CARGO_NET_GIT_FETCH_WITH_CLI=true cargo add --git ssh://git@github.com/tzarebczan/tee-attest.git --rev <commit> tee-attest
+cargo add --git https://github.com/tzarebczan/tee-attest.git --rev <commit> tee-attest
 cargo add tokio --features macros,rt-multi-thread
 cargo add serde_json
 ```

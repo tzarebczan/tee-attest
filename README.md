@@ -16,8 +16,7 @@ One protocol ([`spec/SPEC.md`](spec/SPEC.md)), shared test vectors, four impleme
 | [`rust/`](rust/README.md) | `tee-attest` | tokio | port |
 | [`go/`](go/README.md) | `github.com/tzarebczan/tee-attest/go` | Go (see `go.mod`) | port |
 
-Each package README has the private-install command (SSH or `gh` access to this repo
-needed; pin a commit).
+Each package README has the install command (from GitHub, pinned to a commit).
 
 Is a provider/model verifiably usable right now? `tee-attest verify` (from the JS package)
 prints one JSON object and exits 0 (ok), 1 (rejected), 2 (infrastructure/config) or
@@ -31,8 +30,8 @@ Providers: **NEAR AI Cloud** and **Venice** (both dstack on Intel TDX + NVIDIA G
 Others plug in through one adapter; see [`spec/PROVIDERS.md`](spec/PROVIDERS.md) for
 what is checked per provider, the known gaps, and the candidates.
 
-Extracted from desk-v2's `apps/web/src/agent/venice` and `private.ts` and from
-zstack-security-scanner's `packages/tee-attest`, then generalised.
+Extracted from earlier private projects, then generalised. MIT licensed (see `LICENSE`);
+the `nearai-v3` codec is ported from `@nearai/inference-sdk` (MIT, NEAR).
 
 ## What gets checked
 

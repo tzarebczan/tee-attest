@@ -3,13 +3,12 @@
 The reference implementation. Same API in Node (≥22.18) and browsers; Node-only extras
 (TLS observation and pinning, file pins) are in `@tzarebczan/tee-attest/node`.
 
-## Install (private repo)
+## Install
 
-You need read access to `github.com/tzarebczan/tee-attest` over SSH (`ssh -T git@github.com`
-works) or an authenticated `gh` (`gh auth setup-git`). Pin a commit:
+From GitHub, pinned to a commit you reviewed:
 
 ```sh
-pnpm add 'git+ssh://git@github.com/tzarebczan/tee-attest.git#<commit>&path:/js' openai
+pnpm add 'github:tzarebczan/tee-attest#<commit>&path:/js' openai
 ```
 
 Built JavaScript (`dist/`) is committed, so no build step runs on install and plain Node

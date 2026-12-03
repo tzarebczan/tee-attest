@@ -3,6 +3,7 @@ name = "tee-attest"
 version = "0.1.0"
 description = "Verify confidential-inference enclaves yourself (Intel TDX + NVIDIA GPU, dstack), pin what you saw, seal prompts to the attested key, and check the enclave's signature on every reply. NEAR AI Cloud and Venice built in; other providers plug in."
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "Thomas Zarebczan", email = "thomas.zarebczan@gmail.com" }
 ]

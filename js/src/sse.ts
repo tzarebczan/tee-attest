@@ -1,6 +1,6 @@
 // Reading an OpenAI-style SSE reply exactly once, with one parser, and writing
 // every event out again in one plain form, so what a caller is handed is what
-// was checked. Ported from desk-v2's reply-check.ts.
+// was checked.
 
 import { createParser, type EventSourceParser } from "eventsource-parser";
 import { TeeError } from "./errors.ts";

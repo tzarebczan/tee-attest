@@ -10,11 +10,10 @@ vectors in `spec/vectors/`.
 
 ## Install
 
-The repository is private, so tell Go not to use the public proxy or checksum database
-for it, and pin a commit:
+Pin a commit you reviewed:
 
 ```sh
-GOPRIVATE=github.com/tzarebczan/tee-attest go get github.com/tzarebczan/tee-attest/go@<commit>
+go get github.com/tzarebczan/tee-attest/go@<commit>
 ```
 
 ```go
