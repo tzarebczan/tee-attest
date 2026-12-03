@@ -25,13 +25,12 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "prepare": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit -p .",
     "test": "vitest run",
     "test:browser": "node e2e/browser.ts",
     "e2e": "node e2e/live.ts",
-    "check": "pnpm typecheck && pnpm test && pnpm build"
+    "check": "pnpm typecheck && pnpm test && pnpm build && git diff --exit-code -- dist"
   },
   "dependencies": {
     "@noble/ciphers": "^1.3.0",

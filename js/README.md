@@ -12,9 +12,9 @@ works) or an authenticated `gh` (`gh auth setup-git`). Pin a commit:
 pnpm add 'git+ssh://git@github.com/tzarebczan/tee-attest.git#<commit>&path:/js' openai
 ```
 
-The package builds `dist/` in its `prepare` script. pnpm (v10+) runs a dependency's build
-scripts only when allowed: add `"@tzarebczan/tee-attest"` to `onlyBuiltDependencies` (or
-`allowBuilds`) in your `pnpm-workspace.yaml`. Bundlers (Vite, esbuild) can also consume `src/`.
+Built JavaScript (`dist/`) is committed, so no build step runs on install and plain Node
+can import it (Node does not strip types inside `node_modules`). `pnpm check` fails if
+`dist/` is stale.
 
 ## Quick start (Node)
 
