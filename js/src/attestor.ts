@@ -151,6 +151,7 @@ export class Attestor {
   /** Forget cached results (e.g. after a reply failed its signature check). */
   invalidate(provider?: Provider, model?: string): void {
     if (!provider) this.#cache.clear();
-    else this.#cache.delete(`${provider.id}:${provider.baseUrl}:${model}`);
+    else if (model !== undefined) this.#cache.delete(`${provider.id}:${provider.baseUrl}:${model}`);
+    else for (const key of [...this.#cache.keys()]) if (key.startsWith(`${provider.id}:${provider.baseUrl}:`)) this.#cache.delete(key);
   }
 }

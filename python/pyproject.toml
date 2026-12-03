@@ -1,0 +1,33 @@
+[project]
+name = "tee-attest"
+version = "0.1.0"
+description = "Verify confidential-inference enclaves yourself (Intel TDX + NVIDIA GPU, dstack), pin what you saw, seal prompts to the attested key, and check the enclave's signature on every reply. NEAR AI Cloud and Venice built in; other providers plug in."
+readme = "README.md"
+authors = [
+    { name = "Thomas Zarebczan", email = "thomas.zarebczan@gmail.com" }
+]
+requires-python = ">=3.11"
+keywords = ["tee", "attestation", "intel-tdx", "nvidia", "dstack", "confidential-computing", "e2ee"]
+classifiers = ["Typing :: Typed", "Programming Language :: Python :: 3"]
+dependencies = [
+    "cryptography>=51.0.0",
+    "dcap-qvl>=0.7.1,<0.8",
+    "httpx>=0.29.0",
+    "pycryptodome>=4.7.0",
+    "pyjwt[crypto]>=2.15.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.15,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

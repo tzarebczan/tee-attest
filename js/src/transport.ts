@@ -237,7 +237,7 @@ export function createAttestedFetch(options: AttestedFetchOptions): AttestedFetc
 
   const refuse = (p: ReplyProof) => {
     // A reply that fails its check means the cached attestation should not be trusted to keep going.
-    attestor.invalidate(provider, undefined);
+    attestor.invalidate(provider);
     return new TeeError(p.binding === "none" ? "signature_unavailable" : "signature_mismatch", `The reply was not shown to be the attested enclave's answer to this request (${p.binding}, needed ${require}): ${p.detail}`);
   };
 

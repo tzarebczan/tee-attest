@@ -39,23 +39,31 @@ export async function pinnedFetchFactory(): Promise<(spki: string) => typeof glo
   };
 }
 
-/** Pins in a JSON file. A corrupt file is an error, never "no pins". Writes are atomic. */
+/** Pins in a JSON file (snake_case fields, as SPEC §6 and the other languages write them). A corrupt file is an error, never "no pins". Writes are atomic. */
 export function filePins(path: string): PinStore {
-  const load = (): Record<string, Pin[]> => {
+  type Stored = { mr_td?: string; compose_hash?: string; os_image_hash?: string; pinned_at?: string; mrTd?: string; composeHash?: string; osImageHash?: string; pinnedAt?: string };
+  const fromStored = (p: Stored): Pin => ({
+    mrTd: p.mr_td ?? p.mrTd ?? "",
+    composeHash: p.compose_hash ?? p.composeHash ?? "",
+    osImageHash: p.os_image_hash ?? p.osImageHash ?? "",
+    pinnedAt: p.pinned_at ?? p.pinnedAt ?? "",
+  });
+  const toStored = (p: Pin) => ({ mr_td: p.mrTd, compose_hash: p.composeHash, os_image_hash: p.osImageHash, pinned_at: p.pinnedAt });
+  const load = (): Record<string, Stored[]> => {
     if (!existsSync(path)) return {};
     try {
       const value = JSON.parse(readFileSync(path, "utf8")) as unknown;
       if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("not an object");
-      return value as Record<string, Pin[]>;
+      return value as Record<string, Stored[]>;
     } catch (error) {
       throw new Error(`pin file ${path} is malformed (${(error as Error).message}); fix or remove it deliberately`);
     }
   };
   return {
-    get: async (key) => load()[key],
+    get: async (key) => load()[key]?.map(fromStored),
     set: async (key, list) => {
       const all = load();
-      all[key] = [...list];
+      all[key] = list.map(toStored);
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(`${path}.tmp`, `${JSON.stringify(all, null, 2)}\n`);
       renameSync(`${path}.tmp`, path);

@@ -118,3 +118,18 @@ describe("attestation cadence and measurement pins", () => {
     await expect(f(`${server.provider.baseUrl}/embeddings`, chat())).rejects.toMatchObject({ code: "unsupported_request" });
   });
 });
+
+describe("file pins", () => {
+  it("write snake_case and read either spelling", async () => {
+    const { mkdtempSync, readFileSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { filePins } = await import("../src/node.ts");
+    const path = join(mkdtempSync(join(tmpdir(), "pins-")), "pins.json");
+    const pins = filePins(path);
+    await pins.set("p:model:m", [{ mrTd: "a", composeHash: "b", osImageHash: "c", pinnedAt: "t" }]);
+    expect(JSON.parse(readFileSync(path, "utf8"))["p:model:m"][0]).toEqual({ mr_td: "a", compose_hash: "b", os_image_hash: "c", pinned_at: "t" });
+    writeFileSync(path, JSON.stringify({ k: [{ mrTd: "x", composeHash: "y", osImageHash: "z", pinnedAt: "t" }] }));
+    expect((await pins.get("k"))?.[0]?.composeHash).toBe("y");
+  });
+});
