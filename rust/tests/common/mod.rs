@@ -58,12 +58,23 @@ impl FakeEnclave {
     }
 
     pub fn with_compose(compose: &str) -> Self {
+        Self::build(compose, true)
+    }
+
+    /// An enclave whose (replayable) event log has no `os-image-hash` event.
+    pub fn without_os_image() -> Self {
+        Self::build(r#"{"services":{"vllm":{}}}"#, false)
+    }
+
+    fn build(compose: &str, os_image: bool) -> Self {
         let signing = k256_secret();
         let public_key = signing.1;
         let address = eth_address(&hex::decode(&public_key).unwrap()).unwrap();
         let compose_hash = hex::encode(Sha256::digest(compose.as_bytes()));
-        let events =
-            vec![event("app-id", &"aa".repeat(20)), event("compose-hash", &compose_hash), event("os-image-hash", &"bb".repeat(32))];
+        let mut events = vec![event("app-id", &"aa".repeat(20)), event("compose-hash", &compose_hash)];
+        if os_image {
+            events.push(event("os-image-hash", &"bb".repeat(32)));
+        }
         let mut rtmr = vec![0u8; 48];
         for e in &events {
             let mut h = Sha384::new();
@@ -133,12 +144,14 @@ pub enum QuoteBehaviour {
 pub struct StubVerifiers {
     pub quote: QuoteBehaviour,
     pub gpu_fail: bool,
+    /// The detail a failed GPU verdict carries.
+    pub gpu_detail: Option<String>,
     pub tls: Option<String>,
 }
 
 impl StubVerifiers {
     pub fn new() -> Self {
-        Self { quote: QuoteBehaviour::Ok, gpu_fail: false, tls: None }
+        Self { quote: QuoteBehaviour::Ok, gpu_fail: false, gpu_detail: None, tls: None }
     }
 }
 
@@ -164,7 +177,7 @@ impl Verifiers for StubVerifiers {
     }
     async fn gpu_evidence(&self, payload: &str, nonce: &str) -> Result<GpuVerdict, Error> {
         if self.gpu_fail {
-            return Ok(GpuVerdict { pass: false, detail: "nope".into() });
+            return Ok(GpuVerdict { pass: false, detail: self.gpu_detail.clone().unwrap_or_else(|| "nope".into()) });
         }
         let ok = serde_json::from_str::<Value>(payload).ok().and_then(|v| v["nonce"].as_str().map(|n| n == nonce)).unwrap_or(false);
         Ok(GpuVerdict { pass: ok, detail: if ok { "stub NRAS pass" } else { "GPU evidence nonce is not ours" }.into() })
@@ -216,6 +229,16 @@ pub struct FakeOptions {
     pub relay_tool_call: bool,
     /// Serve a TLS-bound gateway too, with this SPKI fingerprint.
     pub gateway_fp: Option<String>,
+    /// Serve a second, malformed model report next to the good one.
+    pub malformed_sibling: bool,
+    /// Label the reply `content-encoding: gzip` (the bytes are unchanged).
+    pub content_encoding: Option<String>,
+    /// Use this reply id instead of `chatcmpl-N`.
+    pub reply_id: Option<String>,
+    /// TLS wire: answer a streaming request with SSE whose events name different ids.
+    pub mixed_ids: bool,
+    /// Put a byte that is not UTF-8 in the reply (inside an SSE comment / after the JSON).
+    pub bad_utf8: bool,
 }
 
 #[derive(Default)]
@@ -260,10 +283,11 @@ impl Provider for FakeProvider {
         let r = http
             .send(HttpRequest::get(format!("{BASE}/attestation?nonce={nonce}&model={model}"), vec![]))
             .await
-            .map_err(|e| Error::EvidenceUnavailable { message: e.0, retryable: true })?;
+            .map_err(|e| Error::EvidenceUnavailable { message: e.message, retryable: true })?;
         let v: Value = serde_json::from_slice(&r.body).unwrap();
         let gateway = v.get("gateway").filter(|g| !g.is_null()).map(|g| serde_json::from_value(g.clone()).unwrap());
-        Ok(Evidence { gateway, models: vec![serde_json::from_value(v["model"].clone()).unwrap()] })
+        let models = v["models"].as_array().unwrap().iter().map(|m| serde_json::from_value(m.clone()).unwrap()).collect();
+        Ok(Evidence { gateway, models })
     }
     fn signature_url(&self, model: &str, response_id: &str) -> String {
         format!("{BASE}/signature/{response_id}?model={model}")
@@ -320,21 +344,35 @@ impl FakeServer {
         *self.calls.last_body.lock().unwrap() = body.clone();
         let req: Value = serde_json::from_str(&body).unwrap();
         let model = req["model"].as_str().unwrap().to_string();
-        let id = format!("chatcmpl-{n}");
+        let id = self.options.reply_id.clone().unwrap_or_else(|| format!("chatcmpl-{n}"));
+        let mut reply_headers: Vec<(String, String)> = vec![];
+        if let Some(enc) = &self.options.content_encoding {
+            reply_headers.push(("content-encoding".into(), enc.clone()));
+        }
 
-        // TLS-pinned gateway: a plain JSON reply signed by the gateway over the two hashes.
+        // TLS-pinned gateway: a plain reply signed by the gateway over the two hashes.
         if request.header("x-client-pub-key").is_none() {
-            let reply = json!({ "id": id, "object": "chat.completion", "choices": [{ "index": 0, "message": { "role": "assistant", "content": "plain hello" }, "finish_reason": "stop" }] }).to_string();
-            let text = format!("{}:{}", sha256_hex(&body_bytes), sha256_hex(reply.as_bytes()));
+            let (content_type, mut reply) = if self.options.mixed_ids && req["stream"] == json!(true) {
+                let sse = format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({ "id": id, "choices": [{ "index": 0, "delta": { "content": "plain " } }] }),
+                    json!({ "id": "other", "choices": [{ "index": 0, "delta": { "content": "hello" } }] })
+                );
+                ("text/event-stream", sse.into_bytes())
+            } else {
+                let json = json!({ "id": id, "object": "chat.completion", "choices": [{ "index": 0, "message": { "role": "assistant", "content": "plain hello" }, "finish_reason": "stop" }] });
+                ("application/json", json.to_string().into_bytes())
+            };
+            if self.options.bad_utf8 {
+                reply.extend_from_slice(b"\xff");
+            }
+            let text = format!("{}:{}", sha256_hex(&body_bytes), sha256_hex(&reply));
             self.signatures
                 .lock()
                 .unwrap()
                 .insert(id, json!({ "text": text, "signature": sign_eip191(&text, &self.gateway.secret).unwrap() }));
-            return HttpResponse {
-                status: 200,
-                headers: vec![("content-type".into(), "application/json".into())],
-                body: reply.into_bytes(),
-            };
+            reply_headers.push(("content-type".into(), content_type.into()));
+            return HttpResponse { status: 200, headers: reply_headers, body: reply };
         }
 
         let client_key = request.header("x-client-pub-key").unwrap().to_string();
@@ -368,11 +406,18 @@ impl FakeServer {
         }
         chunks.push(json!({ "id": id, "choices": [{ "index": 0, "delta": {}, "finish_reason": if self.options.tool_call { "tool_calls" } else { "stop" } }] }));
         let sse: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n";
-        let text = format!("{model}:{}:{}", sha256_hex(&body_bytes), sha256_hex(sse.as_bytes()));
+        let mut sse = sse.into_bytes();
+        if self.options.bad_utf8 {
+            let mut with = b": \xff\n\n".to_vec();
+            with.extend_from_slice(&sse);
+            sse = with;
+        }
+        let text = format!("{model}:{}:{}", sha256_hex(&body_bytes), sha256_hex(&sse));
         let key = if self.options.rogue_signer { &self.rogue } else { &self.enclave.secret };
         self.signatures.lock().unwrap().insert(id, json!({ "text": text, "signature": sign_eip191(&text, key).unwrap() }));
-        let sent = if self.options.tamper { sse.replace("[DONE]", "[DONE]\n\n") } else { sse };
-        HttpResponse { status: 200, headers: vec![("content-type".into(), "text/event-stream".into())], body: sent.into_bytes() }
+        let sent = if self.options.tamper { String::from_utf8(sse).unwrap().replace("[DONE]", "[DONE]\n\n").into_bytes() } else { sse };
+        reply_headers.push(("content-type".into(), "text/event-stream".into()));
+        HttpResponse { status: 200, headers: reply_headers, body: sent }
     }
 }
 
@@ -390,11 +435,16 @@ impl Http for FakeServer {
                 .gateway_fp
                 .as_ref()
                 .map(|fp| self.gateway.report(&nonce, &Tweak { tls_fp: Some(fp.clone()), ..Default::default() }));
-            return Ok(json_response(200, json!({ "model": model, "gateway": gateway })));
+            let mut models = vec![serde_json::to_value(&model).unwrap()];
+            if self.options.malformed_sibling {
+                models.push(json!({ "signing_address": 42, "intel_quote": "00" }));
+            }
+            return Ok(json_response(200, json!({ "models": models, "gateway": gateway })));
         }
         if path.contains("/signature/") {
             self.calls.signature.fetch_add(1, Ordering::SeqCst);
-            let id = path.rsplit('/').next().unwrap();
+            let id = path.rsplit('/').next().unwrap().to_string();
+            let id = id.as_str();
             return Ok(match self.signatures.lock().unwrap().get(id) {
                 Some(s) => json_response(200, s.clone()),
                 None => HttpResponse { status: 404, headers: vec![], body: b"not yet".to_vec() },

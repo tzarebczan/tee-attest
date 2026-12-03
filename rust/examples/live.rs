@@ -2,8 +2,8 @@
 //!
 //!   NEAR_API_KEY=... VENICE_API_KEY=... cargo run --example live
 //!
-//! (or set TEE_ATTEST_ENV_FILE to a dotenv file holding them). Every step prints
-//! PASS / FAIL / SKIP; exits 1 on any FAIL. Key values are never printed.
+//! (or set TEE_ATTEST_ENV_FILE to a dotenv file holding them; no other file is read). Every
+//! step prints PASS / FAIL / SKIP; exits 1 on any FAIL. Key values are never printed.
 
 use serde_json::{Value, json};
 use std::future::Future;
@@ -76,7 +76,13 @@ async fn main() {
     let sink = receipts.clone();
     let options =
         AttestorOptions { on_receipt: Some(Arc::new(move |r: &Receipt| sink.lock().unwrap().push(r.clone()))), ..Default::default() };
-    let attestor = Attestor::new(options);
+    let attestor = match Attestor::new(options) {
+        Ok(a) => a,
+        Err(e) => {
+            println!("FAIL attestor: {}: {e}", e.code());
+            std::process::exit(1);
+        }
+    };
     let near: Arc<dyn Provider> = Arc::new(providers::near(near_key, None));
     let venice: Arc<dyn Provider> = Arc::new(providers::venice(venice_key, None));
     let attestations = |r: &Arc<Mutex<Vec<Receipt>>>| r.lock().unwrap().iter().filter(|x| matches!(x, Receipt::Attestation { .. })).count();
@@ -183,8 +189,10 @@ async fn main() {
         };
         let c = AttestedClient::new(attestor.clone(), near.clone(), options).map_err(|e| e.to_string())?;
         match c.chat_completions(ask(&near_model, "Say hi.", json!({}))).await {
-            Err(e) if e.to_string().contains("TLS_PIN_MISMATCH") => Ok(format!("refused ({}): TLS_PIN_MISMATCH", e.code())),
-            Err(e) => Err(format!("refused, but not by the pin: {}: {e}", e.code())),
+            Err(e) if e.code() == "network_error" && !e.retryable() && e.to_string().contains("TLS_PIN_MISMATCH") => {
+                Ok(format!("refused ({}, retryable {}): TLS_PIN_MISMATCH", e.code(), e.retryable()))
+            }
+            Err(e) => Err(format!("refused, but not as a terminal pin mismatch: {} (retryable {}): {e}", e.code(), e.retryable())),
             Ok(_) => Err("connected despite a wrong pin".into()),
         }
     })
@@ -197,7 +205,7 @@ async fn main() {
     })
     .await;
 
-    run.step("venice e2ee (dstack-v1): sealed chat, signature checked", async {
+    run.step("venice e2ee (dstack-v1): sealed text chat, exact signature required (the default)", async {
         let c = AttestedClient::new(attestor.clone(), venice.clone(), ClientOptions::default()).map_err(|e| e.to_string())?;
         let r = c
             .chat_completions(ask(&venice_model, "Reply with exactly the word: pong", json!({})))

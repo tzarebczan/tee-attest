@@ -65,16 +65,25 @@ fn eip191_digest(text: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// Recover the signer address of an EIP-191 personal message. `signature` is r‖s‖v hex (65 bytes, v 27/28 or 0/1).
+/// Recover the signer address of an EIP-191 personal message. `signature` is r‖s‖v hex
+/// (65 bytes). `v` must be 0, 1, 27 or 28 (SPEC §9); any other value is malformed. A high-`s`
+/// signature is accepted: it is normalised to low `s` with the recovery parity flipped.
 pub fn recover_eip191_signer(text: &str, signature: &str) -> Result<String, String> {
     let raw = from_hex(signature)?;
     if raw.len() != 65 {
         return Err("signature is not 65 bytes".into());
     }
-    let v = raw[64];
-    let v = if v >= 27 { v - 27 } else { v };
-    let recid = RecoveryId::from_byte(v).ok_or("bad recovery id")?;
+    let parity = match raw[64] {
+        0 | 27 => 0u8,
+        1 | 28 => 1u8,
+        v => return Err(format!("bad recovery id {v}")),
+    };
     let sig = Signature::from_slice(&raw[..64]).map_err(|e| e.to_string())?;
+    let (sig, parity) = match sig.normalize_s() {
+        Some(low) => (low, parity ^ 1),
+        None => (sig, parity),
+    };
+    let recid = RecoveryId::from_byte(parity).ok_or("bad recovery id")?;
     let key = VerifyingKey::recover_from_prehash(&eip191_digest(text), &sig, recid).map_err(|e| e.to_string())?;
     eth_address(key.to_encoded_point(false).as_bytes())
 }
@@ -164,7 +173,7 @@ pub const E2EE_MIN_HEX: usize = 186;
 /// Whether a string has the shape of a sealed message (lowercase hex, ≥ 186 chars, starts `04`).
 pub fn looks_encrypted(value: &str) -> bool {
     value.len() >= E2EE_MIN_HEX
-        && value.len() % 2 == 0
+        && value.len().is_multiple_of(2)
         && value.starts_with("04")
         && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

@@ -77,7 +77,10 @@ impl ServerCertVerifier for SpkiPinVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let seen = spki_sha256(end_entity.as_ref()).map_err(rustls::Error::General)?;
         if seen != self.pin {
-            return Err(rustls::Error::General("TLS_PIN_MISMATCH: the key is not the one bound in the gateway's attestation".into()));
+            return Err(rustls::Error::General(format!(
+                "{}: the key is not the one bound in the gateway's attestation",
+                crate::http::TLS_PIN_MISMATCH
+            )));
         }
         self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
@@ -117,10 +120,14 @@ pub fn pinned_client_config(spki_sha256: &str) -> ClientConfig {
     config
 }
 
-/// A reqwest client pinned to the given SPKI sha256.
+/// A reqwest client pinned to the given SPKI sha256, built from fixed settings: HTTPS only (a
+/// plain-HTTP URL is refused before anything is sent), no redirects, no proxies.
 pub fn pinned_client(spki_sha256: &str) -> Result<reqwest::Client, Error> {
     reqwest::Client::builder()
         .tls_backend_preconfigured(pinned_client_config(spki_sha256))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| Error::UnsupportedRequest(format!("cannot build a pinned TLS client: {e}")))

@@ -185,6 +185,63 @@ async fn gateway_vector_fails_binding_under_a_different_observed_tls_key() {
         EnclaveContext { role: Role::Gateway, nonce: vector["nonce"].as_str().unwrap().into(), tls_host: Some("cloud-api.near.ai".into()) };
     let e = verify_enclave(&report, &ctx, &Observing(FactsVerifiers(case["quote_facts"].clone())), &Policy::default()).await.unwrap();
     assert!(!e.check(CheckName::SignerBinding).unwrap().ok);
-    assert!(e.check(CheckName::TlsObserved).unwrap().ok);
+    // Observing a key is not enough: it must be the bound one, and an unbound key is never the pin.
+    assert!(!e.check(CheckName::TlsObserved).unwrap().ok);
+    assert!(e.tls_spki_sha256.is_none());
     assert!(!e.ok);
+}
+
+#[test]
+fn eip191_accepts_only_v_0_1_27_28() {
+    let (secret, public) = common::k256_secret();
+    let sig = hex::decode(sign_eip191("t", &secret).unwrap()).unwrap();
+    let parity = sig[64] - 27;
+    for v in [parity, parity + 27] {
+        let mut raw = sig.clone();
+        raw[64] = v;
+        assert_eq!(recover_eip191_signer("t", &hex::encode(&raw)).unwrap(), eth_address(&hex::decode(&public).unwrap()).unwrap(), "v {v}");
+    }
+    for v in [2u8, 3, 26, 29, 30, 255] {
+        let mut raw = sig.clone();
+        raw[64] = v;
+        assert!(recover_eip191_signer("t", &hex::encode(&raw)).is_err(), "v {v} must be refused");
+    }
+}
+
+#[test]
+fn eip191_accepts_a_high_s_signature_with_its_parity_flipped() {
+    use k256::ecdsa::Signature;
+    let (secret, public) = common::k256_secret();
+    let address = eth_address(&hex::decode(&public).unwrap()).unwrap();
+    let sig = hex::decode(sign_eip191("high s", &secret).unwrap()).unwrap();
+    let low = Signature::from_slice(&sig[..64]).unwrap();
+    let (r, s) = low.split_scalars();
+    let high = Signature::from_scalars(r.to_bytes(), (-*s).to_bytes()).unwrap();
+    assert!(high.normalize_s().is_some(), "the test signature must be high-s");
+    let mut raw = high.to_bytes().to_vec();
+    raw.push(if sig[64] == 27 { 28 } else { 27 });
+    assert_eq!(recover_eip191_signer("high s", &hex::encode(&raw)).unwrap(), address);
+}
+
+#[test]
+fn event_log_rules() {
+    let ev = |imr: Value, ty: Value, payload: &str| serde_json::json!([{ "imr": imr, "event_type": ty, "digest": "", "event": "x", "event_payload": payload }]);
+    // Integral JSON numbers, 0x-prefixed hex and empty payloads are accepted.
+    let ok = decode_event_log(Some(&ev(3.0.into(), 1.into(), "0xABcd"))).unwrap();
+    assert_eq!((ok[0].imr, ok[0].event_payload.as_str()), (3, "abcd"));
+    assert!(decode_event_log(Some(&ev(3.into(), (u32::MAX as u64).into(), ""))).is_ok());
+    // Out of range or fractional numbers, non-hex payloads, and JSON text holding null are refused.
+    for bad in [
+        ev(4.into(), 1.into(), ""),
+        ev((-1).into(), 1.into(), ""),
+        ev((4294967299u64).into(), 1.into(), ""),
+        ev(3.into(), (1u64 << 32).into(), ""),
+        ev(3.into(), (-1).into(), ""),
+        ev(2.5.into(), 1.into(), ""),
+        ev(3.into(), 1.into(), "zz"),
+        Value::String("null".into()),
+        Value::Null,
+    ] {
+        assert!(decode_event_log(Some(&bad)).is_err(), "{bad}");
+    }
 }

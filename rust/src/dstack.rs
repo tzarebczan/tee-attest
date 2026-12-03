@@ -3,7 +3,7 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha384};
 
-/// One event of a dstack event log.
+/// One event of a dstack event log, validated: hex fields are lowercase without `0x`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DstackEvent {
     pub imr: u32,
@@ -13,7 +13,22 @@ pub struct DstackEvent {
     pub event_payload: String,
 }
 
-/// Decode an event log given as a JSON array or as JSON text of one.
+/// A JSON number with no fractional part in `0..=max`.
+fn integer(value: Option<&Value>, max: f64) -> Option<f64> {
+    let n = value?.as_f64()?;
+    (n.is_finite() && n.fract() == 0.0 && (0.0..=max).contains(&n)).then_some(n)
+}
+
+/// Hex with an optional `0x`, lowercased; None when it is not hex.
+fn hex_text(value: Option<&Value>) -> Option<String> {
+    let s = value?.as_str()?;
+    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    (s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
+}
+
+/// Decode an event log given as a JSON array or as JSON text of one (SPEC §5.9): `imr` and
+/// `event_type` integers with `0 ≤ imr ≤ 3` and `0 ≤ event_type < 2^32`; `digest` and
+/// `event_payload` hex, an optional `0x` ignored. JSON text holding `null` is malformed.
 pub fn decode_event_log(value: Option<&Value>) -> Result<Vec<DstackEvent>, String> {
     let parsed;
     let list = match value {
@@ -28,17 +43,17 @@ pub fn decode_event_log(value: Option<&Value>) -> Result<Vec<DstackEvent>, Strin
     items
         .iter()
         .map(|item| {
-            let num = |k: &str| item.get(k).and_then(Value::as_f64).filter(|n| n.fract() == 0.0);
-            let text = |k: &str| item.get(k).and_then(Value::as_str).map(str::to_string);
-            match (num("imr"), num("event_type"), text("digest"), text("event"), text("event_payload")) {
-                (Some(imr), Some(event_type), Some(digest), Some(event), Some(event_payload)) => Ok(DstackEvent {
-                    imr: imr as i64 as u32,
-                    // JS `>>> 0`: the type is taken modulo 2^32.
-                    event_type: (event_type as i64) as u32,
-                    digest,
-                    event,
-                    event_payload,
-                }),
+            let event = item.get("event").and_then(Value::as_str).map(str::to_string);
+            match (
+                integer(item.get("imr"), 3.0),
+                integer(item.get("event_type"), u32::MAX as f64),
+                hex_text(item.get("digest")),
+                event,
+                hex_text(item.get("event_payload")),
+            ) {
+                (Some(imr), Some(event_type), Some(digest), Some(event), Some(event_payload)) => {
+                    Ok(DstackEvent { imr: imr as u32, event_type: event_type as u32, digest, event, event_payload })
+                }
                 _ => Err("an event in the log is malformed".to_string()),
             }
         })
@@ -59,7 +74,7 @@ pub fn replay_rtmr3(events: &[DstackEvent]) -> Result<String, String> {
         h.update(b":");
         h.update(&payload);
         let computed = h.finalize();
-        if !event.digest.is_empty() && event.digest.to_ascii_lowercase() != hex::encode(computed) {
+        if !event.digest.is_empty() && event.digest != hex::encode(computed) {
             return Err(format!("event log digest mismatch for RTMR3 event \"{}\"", event.event));
         }
         let mut h = Sha384::new();

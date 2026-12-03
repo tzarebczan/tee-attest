@@ -15,8 +15,8 @@
 //! use std::sync::Arc;
 //! use tee_attest::{Attestor, AttestorOptions, AttestedClient, ClientOptions, providers};
 //!
-//! # async fn run() -> Result<(), tee_attest::Error> {
-//! let attestor = Attestor::new(AttestorOptions::default());
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let attestor = Attestor::new(AttestorOptions::default())?;
 //! let near: Arc<dyn providers::Provider> = Arc::new(providers::near(std::env::var("NEAR_API_KEY").ok(), None));
 //! let client = AttestedClient::new(attestor, near, ClientOptions::default())?;
 //! let reply = client
@@ -25,7 +25,12 @@
 //!         "messages": [{ "role": "user", "content": "Say hi" }],
 //!     }))
 //!     .await?;
-//! println!("{} ({:?})", reply.json().unwrap()["choices"][0]["message"]["content"], reply.proof.map(|p| p.binding));
+//! if !reply.is_success() {
+//!     return Err(format!("HTTP {}: {}", reply.status, reply.body).into()); // e.g. 402: no credit
+//! }
+//! let body = reply.json()?;
+//! let proof = reply.proof.as_ref().ok_or("no proof")?; // Await mode: present on every 2xx reply
+//! println!("{} ({})", body["choices"][0]["message"]["content"], proof.binding);
 //! # Ok(()) }
 //! # }
 //! ```
@@ -49,7 +54,10 @@ pub mod tls;
 pub mod verifiers;
 
 pub use attestor::{Attestation, Attestor, AttestorOptions, Binding, Receipt, ReceiptSink, format_attestation};
-pub use client::{AttestMode, AttestedClient, ClientOptions, OnUnverified, Reply, ReplyProof, SignatureMode, Stats, check_reply_signature};
+pub use client::{
+    AttestMode, AttestedClient, ClientOptions, OnUnverified, Reply, ReplyProof, RequiredBinding, SignatureMode, Stats,
+    check_reply_signature,
+};
 pub use e2ee::Codec;
 pub use enclave::{Check, CheckName, EnclaveContext, Measurements, Policy, RawReport, Role, VerifiedEnclave, verify_enclave};
 pub use error::{Error, Result};

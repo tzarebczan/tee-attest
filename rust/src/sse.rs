@@ -56,7 +56,7 @@ fn sse_data(text: &str) -> Vec<String> {
 }
 
 /// A whole reply read into events. Refuses data that is not JSON, anything after `[DONE]`,
-/// and events naming different reply ids.
+/// and events naming different reply ids (an empty id counts as different from any other).
 #[derive(Debug, Clone)]
 pub struct Reply {
     pub events: Vec<ReplyEvent>,
@@ -115,19 +115,49 @@ pub fn asks_for_tool(value: &Value) -> bool {
     walk(value, 0)
 }
 
-/// Fold an SSE chat-completion stream into the one JSON object a non-streaming caller expects.
+/// A non-negative integer `index` (no fractional part), 0 when absent.
+fn index_of(v: &Value) -> Result<u64, Error> {
+    match v.get("index") {
+        None | Some(Value::Null) => Ok(0),
+        Some(n) => match n.as_f64() {
+            Some(f) if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64 => Ok(f as u64),
+            _ => Err(malformed("an index is not a non-negative integer.")),
+        },
+    }
+}
+
+/// A string field's text: the string, or for `content` the concatenated `text` of its parts.
+fn text_of(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(parts) => Some(parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect()),
+        _ => None,
+    }
+}
+
+/// Fold an SSE chat-completion stream into the one JSON object a non-streaming caller expects
+/// (SPEC §10): every event's `choices[].delta` or `choices[].message` contributes; `content`
+/// (or the text of its parts), `reasoning_content`, `reasoning` and `refusal` concatenate;
+/// `tool_calls` fold by index; `function_call` name and arguments concatenate; `audio` keeps the
+/// last id and concatenates data; `nearai_tool_result` is the last seen; `finish_reason` the
+/// last non-null.
 pub fn aggregate_sse(sse: &str) -> Result<Value, Error> {
+    #[derive(Default)]
     struct ToolCall {
-        id: Option<String>,
+        id: String,
         name: String,
         arguments: String,
     }
+    #[derive(Default)]
     struct Choice {
-        content: String,
-        reasoning: String,
+        text: [String; 4],
         tool_calls: Vec<(u64, ToolCall)>,
+        function_call: Option<(String, String)>,
+        audio: Option<(Value, String)>,
+        tool_result: Option<Value>,
         finish_reason: Value,
     }
+    const TEXT: [&str; 4] = ["content", "reasoning_content", "reasoning", "refusal"];
     let reply = read_reply(sse)?;
     let mut base = Map::new();
     let mut choices: Vec<(u64, Choice)> = Vec::new();
@@ -148,42 +178,52 @@ pub fn aggregate_sse(sse: &str) -> Result<Value, Error> {
             }
         }
         for part in value.get("choices").and_then(Value::as_array).into_iter().flatten() {
-            let index = part.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let index = index_of(part)?;
             let pos = match choices.iter().position(|(i, _)| *i == index) {
                 Some(p) => p,
                 None => {
-                    choices.push((
-                        index,
-                        Choice { content: String::new(), reasoning: String::new(), tool_calls: vec![], finish_reason: Value::Null },
-                    ));
+                    choices.push((index, Choice { finish_reason: Value::Null, ..Default::default() }));
                     choices.len() - 1
                 }
             };
             let c = &mut choices[pos].1;
-            let empty = Value::Object(Map::new());
-            let d = part.get("delta").unwrap_or(&empty);
-            if let Some(s) = d.get("content").and_then(Value::as_str) {
-                c.content.push_str(s);
-            }
-            if let Some(s) = d.get("reasoning_content").and_then(Value::as_str) {
-                c.reasoning.push_str(s);
-            }
-            for call in d.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
-                let i = call.get("index").and_then(Value::as_u64).unwrap_or(0);
-                let tpos = match c.tool_calls.iter().position(|(ti, _)| *ti == i) {
-                    Some(p) => p,
-                    None => {
-                        c.tool_calls.push((i, ToolCall { id: None, name: String::new(), arguments: String::new() }));
-                        c.tool_calls.len() - 1
+            for holder in ["delta", "message"] {
+                let Some(d) = part.get(holder).filter(|d| d.is_object()) else { continue };
+                for (slot, field) in TEXT.iter().enumerate() {
+                    if let Some(t) = text_of(d.get(*field)) {
+                        c.text[slot].push_str(&t);
                     }
-                };
-                let t = &mut c.tool_calls[tpos].1;
-                if let Some(id) = call.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    t.id = Some(id.to_string());
                 }
-                if let Some(f) = call.get("function") {
-                    t.name.push_str(f.get("name").and_then(Value::as_str).unwrap_or(""));
-                    t.arguments.push_str(f.get("arguments").and_then(Value::as_str).unwrap_or(""));
+                for call in d.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+                    let i = index_of(call)?;
+                    let tpos = match c.tool_calls.iter().position(|(ti, _)| *ti == i) {
+                        Some(p) => p,
+                        None => {
+                            c.tool_calls.push((i, ToolCall::default()));
+                            c.tool_calls.len() - 1
+                        }
+                    };
+                    let t = &mut c.tool_calls[tpos].1;
+                    t.id.push_str(call.get("id").and_then(Value::as_str).unwrap_or(""));
+                    if let Some(f) = call.get("function") {
+                        t.name.push_str(f.get("name").and_then(Value::as_str).unwrap_or(""));
+                        t.arguments.push_str(f.get("arguments").and_then(Value::as_str).unwrap_or(""));
+                    }
+                }
+                if let Some(f) = d.get("function_call").filter(|f| f.is_object()) {
+                    let fc = c.function_call.get_or_insert_with(Default::default);
+                    fc.0.push_str(f.get("name").and_then(Value::as_str).unwrap_or(""));
+                    fc.1.push_str(f.get("arguments").and_then(Value::as_str).unwrap_or(""));
+                }
+                if let Some(a) = d.get("audio").filter(|a| a.is_object()) {
+                    let audio = c.audio.get_or_insert_with(|| (Value::Null, String::new()));
+                    if let Some(id) = a.get("id").filter(|v| !v.is_null()) {
+                        audio.0 = id.clone();
+                    }
+                    audio.1.push_str(a.get("data").and_then(Value::as_str).unwrap_or(""));
+                }
+                if let Some(r) = d.get("nearai_tool_result").filter(|r| !r.is_null()) {
+                    c.tool_result = Some(r.clone());
                 }
             }
             if let Some(fr) = part.get("finish_reason").filter(|v| !v.is_null() && v.as_str() != Some("")) {
@@ -198,9 +238,12 @@ pub fn aggregate_sse(sse: &str) -> Result<Value, Error> {
         .map(|(index, c)| {
             let mut message = Map::new();
             message.insert("role".into(), json!("assistant"));
-            message.insert("content".into(), json!(c.content));
-            if !c.reasoning.is_empty() {
-                message.insert("reasoning_content".into(), json!(c.reasoning));
+            let [content, reasoning_content, reasoning, refusal] = c.text;
+            message.insert("content".into(), json!(content));
+            for (k, v) in [("reasoning_content", reasoning_content), ("reasoning", reasoning), ("refusal", refusal)] {
+                if !v.is_empty() {
+                    message.insert(k.into(), json!(v));
+                }
             }
             if !c.tool_calls.is_empty() {
                 let calls: Vec<Value> = c
@@ -208,8 +251,8 @@ pub fn aggregate_sse(sse: &str) -> Result<Value, Error> {
                     .into_iter()
                     .map(|(_, t)| {
                         let mut call = Map::new();
-                        if let Some(id) = t.id {
-                            call.insert("id".into(), json!(id));
+                        if !t.id.is_empty() {
+                            call.insert("id".into(), json!(t.id));
                         }
                         call.insert("type".into(), json!("function"));
                         call.insert("function".into(), json!({ "name": t.name, "arguments": t.arguments }));
@@ -217,6 +260,20 @@ pub fn aggregate_sse(sse: &str) -> Result<Value, Error> {
                     })
                     .collect();
                 message.insert("tool_calls".into(), Value::Array(calls));
+            }
+            if let Some((name, arguments)) = c.function_call {
+                message.insert("function_call".into(), json!({ "name": name, "arguments": arguments }));
+            }
+            if let Some((id, data)) = c.audio {
+                let mut audio = Map::new();
+                if !id.is_null() {
+                    audio.insert("id".into(), id);
+                }
+                audio.insert("data".into(), json!(data));
+                message.insert("audio".into(), Value::Object(audio));
+            }
+            if let Some(r) = c.tool_result {
+                message.insert("nearai_tool_result".into(), r);
             }
             json!({ "index": index, "message": Value::Object(message), "finish_reason": c.finish_reason })
         })

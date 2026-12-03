@@ -2,7 +2,7 @@
 //! enclaves (Intel TDX + NVIDIA GPU, dstack). Model enclaves accept secp256k1 E2EE (nearai-v3)
 //! and sign `"{model}:{sha256(request)}:{sha256(response)}"`; the gateway signs the two hashes.
 
-use super::{Evidence, Headers, Provider, SignedText, Wire, as_report, bearer, get_json, query};
+use super::{Evidence, Headers, Provider, SignedText, Wire, as_report, bearer, get_json, path_segment, query};
 use crate::e2ee::Codec;
 use crate::enclave::Role;
 use crate::error::Error;
@@ -75,21 +75,19 @@ impl Provider for Near {
     async fn fetch_evidence(&self, model: &str, nonce: &str, http: &dyn Http) -> Result<Evidence, Error> {
         // The gateway is asked for its TLS binding; model enclaves, which sit behind it, for the plain signer binding.
         let (bound, plain) = futures::try_join!(self.report(model, nonce, true, http), self.report(model, nonce, false, http))?;
+        // NEAR always fronts its models with an attested gateway: a model-only response is refused.
         let gateway = match bound.get("gateway_attestation") {
-            Some(g) if !g.is_null() => Some(as_report("near", g)?),
-            _ => None,
+            Some(g) if g.is_object() => as_report("near", g)?,
+            _ => return Err(Error::EvidenceMalformed("near: the response has no gateway_attestation".into())),
         };
-        let models = plain
-            .get("model_attestations")
-            .and_then(Value::as_array)
-            .map(|list| list.iter().map(|r| as_report("near", r)).collect::<Result<Vec<_>, _>>())
-            .transpose()?
-            .unwrap_or_default();
-        Ok(Evidence { gateway, models })
+        let models = match plain.get("model_attestations").and_then(Value::as_array) {
+            Some(list) if !list.is_empty() => list.iter().map(crate::enclave::RawReport::from_value).collect(),
+            _ => return Err(Error::EvidenceMalformed("near: model_attestations is not a non-empty list".into())),
+        };
+        Ok(Evidence { gateway: Some(gateway), models })
     }
     fn signature_url(&self, model: &str, response_id: &str) -> String {
-        let id: String = url::form_urlencoded::byte_serialize(response_id.as_bytes()).collect();
-        format!("{}/signature/{id}?{}", self.base, query(&[("model", model), ("signing_algo", "ecdsa")]))
+        format!("{}/signature/{}?{}", self.base, path_segment(response_id), query(&[("model", model), ("signing_algo", "ecdsa")]))
     }
     fn signed_text(&self, model: &str, role: Role, request_hash: &str, response_hash: &str) -> SignedText {
         let exact = match role {

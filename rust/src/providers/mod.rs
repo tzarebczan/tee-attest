@@ -41,6 +41,18 @@ impl Wire {
     }
 }
 
+impl std::str::FromStr for Wire {
+    type Err = Error;
+    /// `e2ee` or `tls-pinned-gateway` exactly; anything else is `unsupported_request`.
+    fn from_str(s: &str) -> Result<Self, Error> {
+        match s {
+            "e2ee" => Ok(Wire::E2ee),
+            "tls-pinned-gateway" => Ok(Wire::TlsPinnedGateway),
+            _ => Err(Error::UnsupportedRequest(format!("wire {s:?} is not one of e2ee, tls-pinned-gateway"))),
+        }
+    }
+}
+
 /// The text an enclave must have signed for one exchange.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SignedText {
@@ -77,7 +89,8 @@ pub trait Provider: Send + Sync {
     /// Where the enclave's signature for a finished response is.
     fn signature_url(&self, model: &str, response_id: &str) -> String;
     fn signed_text(&self, model: &str, role: Role, request_hash: &str, response_hash: &str) -> SignedText;
-    /// True when the provider forwards request and response bytes unchanged (exact binding possible).
+    /// True when the provider forwards request and response bytes unchanged (exact binding
+    /// possible). Informational: the required binding defaults to exact for every provider.
     fn bytes_preserved(&self) -> bool;
     /// Extra headers for an inference call on a given wire.
     fn request_headers(&self, _wire: Wire) -> Headers {
@@ -102,27 +115,41 @@ pub async fn get_json(provider: &str, url: &str, headers: Headers, http: &dyn Ht
         .send(HttpRequest::get(url, headers))
         .await
         .map_err(|e| Error::EvidenceUnavailable { message: format!("{provider}: network error: {e}"), retryable: true })?;
-    let text = response.text();
     if !response.is_success() {
-        let head: String = text.chars().take(200).collect();
+        let head: String = response.text().chars().take(200).collect();
         return Err(Error::EvidenceUnavailable {
             message: format!("{provider}: HTTP {}: {head}", response.status),
             retryable: RETRYABLE.contains(&response.status),
         });
     }
-    serde_json::from_str(&text).map_err(|_| Error::EvidenceMalformed(format!("{provider}: evidence is not JSON")))
+    serde_json::from_slice(&response.body).map_err(|_| Error::EvidenceMalformed(format!("{provider}: evidence is not JSON")))
 }
 
-/// Read one enclave report out of a provider's JSON.
+/// Read one enclave report out of a provider's JSON. The response as a whole must be an object
+/// (else `evidence_malformed`); a report whose fields have the wrong shape is returned with
+/// [`RawReport::malformed`] set, so that enclave fails its checks while its siblings are judged.
 pub fn as_report(provider: &str, value: &Value) -> Result<RawReport, Error> {
-    let ok = value.get("intel_quote").is_some_and(Value::is_string) && value.get("signing_address").is_some_and(Value::is_string);
-    if !ok {
+    if !value.is_object() {
         return Err(Error::EvidenceMalformed(format!("{provider}: no enclave evidence in the response")));
     }
-    serde_json::from_value(value.clone()).map_err(|e| Error::EvidenceMalformed(format!("{provider}: enclave evidence malformed: {e}")))
+    Ok(RawReport::from_value(value))
 }
 
 /// `application/x-www-form-urlencoded` query from pairs.
 pub(crate) fn query(pairs: &[(&str, &str)]) -> String {
     url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
+}
+
+/// Percent-encode one URL path segment (RFC 3986): unreserved characters stay, everything else
+/// is `%XX`, so a space is `%20` (never `+`) and `/`, `?`, `#` cannot change the path.
+pub fn path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }

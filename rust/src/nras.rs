@@ -1,6 +1,8 @@
-//! NVIDIA Remote Attestation Service (SPEC §4). The returned tokens are checked here against
-//! NVIDIA's published JWKS (ES384, issuer `https://nras.attestation.nvidia.com`), the overall
-//! result must be true, and the token's nonce (when present) must be ours.
+//! NVIDIA Remote Attestation Service (SPEC §4). The response shape is checked strictly, then
+//! every token against NVIDIA's published JWKS (fetched from NVIDIA's own URL over TLS): ES384,
+//! issuer `https://nras.attestation.nvidia.com`, a present unexpired `exp`, key chosen by `kid`.
+//! The overall result must be true and its `eat_nonce` ours. A key set that cannot be fetched
+//! or parsed is `verifier_unavailable`.
 
 use crate::error::Error;
 use crate::verifiers::{GpuVerdict, NRAS_ISSUER, NRAS_JWKS_URL, NRAS_URL};
@@ -48,28 +50,20 @@ impl NrasVerifier {
         serde_json::from_str(&text).map_err(|e| unavailable(format!("not a JWKS: {e}")))
     }
 
-    /// The key for `kid`, refetching the JWKS once when the kid is unknown or the cache is old.
-    async fn key_for(&self, kid: Option<&str>) -> Result<Option<DecodingKey>, Error> {
+    /// NVIDIA's key set: cached for an hour, refetched once when a token names a kid the cached
+    /// set does not hold exactly once.
+    async fn keys_for(&self, kids: &[String]) -> Result<JwkSet, Error> {
         let mut guard = self.jwks.lock().await;
-        for attempt in 0..2 {
-            let stale = guard.as_ref().is_none_or(|(at, _)| at.elapsed() > JWKS_TTL);
-            if stale || attempt == 1 {
-                *guard = Some((Instant::now(), self.fetch_jwks().await?));
-            }
-            let set = &guard.as_ref().expect("filled above").1;
-            let jwk = match kid {
-                Some(k) => set.find(k),
-                None if set.keys.len() == 1 => set.keys.first(),
-                None => None,
-            };
-            if let Some(jwk) = jwk {
-                return Ok(DecodingKey::from_jwk(jwk).ok());
-            }
-            if stale {
-                break;
-            }
+        let stale = guard.as_ref().is_none_or(|(at, _)| at.elapsed() > JWKS_TTL);
+        if stale {
+            *guard = Some((Instant::now(), self.fetch_jwks().await?));
         }
-        Ok(None)
+        let set = &guard.as_ref().expect("filled above").1;
+        let all_known = kids.iter().all(|k| set.keys.iter().filter(|j| j.common.key_id.as_deref() == Some(k)).count() == 1);
+        if !all_known && !stale {
+            *guard = Some((Instant::now(), self.fetch_jwks().await?));
+        }
+        Ok(guard.as_ref().expect("filled above").1.clone())
     }
 
     pub async fn verify(&self, payload: &str, nonce: &str) -> Result<GpuVerdict, Error> {
@@ -99,61 +93,93 @@ impl NrasVerifier {
         if status != 200 {
             return fail(&format!("NRAS rejected the evidence (HTTP {status})"));
         }
-        // [["JWT", overall], { "GPU-0": token, ... }]
-        let parsed: Value = match serde_json::from_str(&body) {
-            Ok(v) => v,
-            Err(_) => return fail("NRAS response was not understood"),
+        let tokens = match parse_response(&body) {
+            Ok(t) => t,
+            Err(why) => return fail(&why),
         };
-        let Some(overall) = parsed.get(0).and_then(|p| p.get(1)).and_then(Value::as_str) else {
-            return fail("NRAS response was not understood");
-        };
-        let mut tokens = vec![overall.to_string()];
-        if let Some(map) = parsed.get(1).and_then(Value::as_object) {
-            tokens.extend(map.values().filter_map(Value::as_str).map(str::to_string));
-        }
-
-        let mut validation = Validation::new(Algorithm::ES384);
-        validation.set_issuer(&[NRAS_ISSUER]);
-        validation.validate_aud = false;
-        validation.required_spec_claims = HashSet::from(["iss".to_string()]);
-        let mut overall_claims: Option<Value> = None;
+        let mut kids = Vec::new();
         for token in &tokens {
-            let header = match decode_header(token) {
-                Ok(h) => h,
-                Err(e) => return fail(&format!("an NRAS token is malformed: {e}")),
-            };
-            if header.alg != Algorithm::ES384 {
-                return fail("an NRAS token is not ES384");
-            }
-            let Some(key) = self.key_for(header.kid.as_deref()).await? else {
-                return fail("an NRAS token is signed by a key NVIDIA does not publish");
-            };
-            match decode::<Value>(token, &key, &validation) {
-                Ok(data) => {
-                    if overall_claims.is_none() {
-                        overall_claims = Some(data.claims);
-                    }
-                }
-                Err(e) => return fail(&format!("an NRAS token's signature did not verify against NVIDIA's keys: {e}")),
+            match token_kid(token) {
+                Ok(kid) => kids.push(kid),
+                Err(why) => return fail(&why),
             }
         }
-        let claims = overall_claims.unwrap_or(Value::Null);
-        if claims.get("x-nvidia-overall-att-result") != Some(&Value::Bool(true)) {
-            return fail("NRAS overall result is not true");
-        }
-        let token_nonce = claims.get("eat_nonce").and_then(Value::as_str).map(str::to_ascii_lowercase);
-        if let Some(n) = &token_nonce {
-            if n != nonce {
-                return fail("NRAS token nonce is not ours");
-            }
-        }
-        Ok(GpuVerdict {
-            pass: true,
-            detail: format!(
-                "NRAS overall result true; {} token(s) signed by NVIDIA{}",
-                tokens.len(),
-                if token_nonce.is_some() { ", nonce bound" } else { "" }
-            ),
-        })
+        let keys = self.keys_for(&kids).await?;
+        check_tokens(&tokens, &keys, nonce)
     }
+}
+
+/// The tokens of an NRAS response, overall first. The response must be exactly
+/// `[["JWT", overall], {"GPU-0": token, ...}]` with at least one detached token, every one a string.
+pub fn parse_response(body: &str) -> Result<Vec<String>, String> {
+    let bad = || "NRAS response was not understood".to_string();
+    let parsed: Value = serde_json::from_str(body).map_err(|_| bad())?;
+    let [head, detached] = parsed.as_array().map(Vec::as_slice).ok_or_else(bad)? else { return Err(bad()) };
+    let [tag, overall] = head.as_array().map(Vec::as_slice).ok_or_else(bad)? else { return Err(bad()) };
+    let (Some("JWT"), Some(overall)) = (tag.as_str(), overall.as_str()) else { return Err(bad()) };
+    let detached = detached.as_object().filter(|m| !m.is_empty()).ok_or_else(bad)?;
+    let mut tokens = vec![overall.to_string()];
+    for (name, token) in detached {
+        let token = token.as_str().ok_or_else(|| format!("NRAS detached entry {name} is not a token"))?;
+        tokens.push(token.to_string());
+    }
+    Ok(tokens)
+}
+
+/// The `kid` of an ES384 token, or why it cannot be checked.
+fn token_kid(token: &str) -> Result<String, String> {
+    let header = decode_header(token).map_err(|e| format!("an NRAS token is malformed: {e}"))?;
+    if header.alg != Algorithm::ES384 {
+        return Err("an NRAS token is not ES384".into());
+    }
+    header.kid.ok_or_else(|| "an NRAS token names no key (kid)".into())
+}
+
+/// Check every token (overall first) against a key set: ES384, NVIDIA's issuer, a present and
+/// unexpired `exp`, the key chosen by `kid` (none or several matching keys fail). The overall
+/// token must say `x-nvidia-overall-att-result: true` and carry `eat_nonce` equal to `nonce`.
+/// A key that cannot be parsed is `verifier_unavailable`.
+pub fn check_tokens(tokens: &[String], keys: &JwkSet, nonce: &str) -> Result<GpuVerdict, Error> {
+    let fail = |d: String| Ok(GpuVerdict { pass: false, detail: d });
+    if tokens.is_empty() {
+        return fail("NRAS returned no tokens".into());
+    }
+    let mut validation = Validation::new(Algorithm::ES384);
+    validation.set_issuer(&[NRAS_ISSUER]);
+    validation.validate_aud = false;
+    validation.validate_exp = true;
+    validation.required_spec_claims = HashSet::from(["iss".to_string(), "exp".to_string()]);
+    let mut overall_claims: Option<Value> = None;
+    for token in tokens {
+        let kid = match token_kid(token) {
+            Ok(k) => k,
+            Err(why) => return fail(why),
+        };
+        let matching: Vec<_> = keys.keys.iter().filter(|j| j.common.key_id.as_deref() == Some(kid.as_str())).collect();
+        let jwk = match matching.as_slice() {
+            [one] => *one,
+            [] => return fail("an NRAS token is signed by a key NVIDIA does not publish".into()),
+            _ => return fail("an NRAS token's kid matches several of NVIDIA's keys".into()),
+        };
+        let key =
+            DecodingKey::from_jwk(jwk).map_err(|e| Error::VerifierUnavailable(format!("NVIDIA JWKS key {kid} cannot be parsed: {e}")))?;
+        match decode::<Value>(token, &key, &validation) {
+            Ok(data) => {
+                if overall_claims.is_none() {
+                    overall_claims = Some(data.claims);
+                }
+            }
+            Err(e) => return fail(format!("an NRAS token did not verify against NVIDIA's keys: {e}")),
+        }
+    }
+    let claims = overall_claims.unwrap_or(Value::Null);
+    if claims.get("x-nvidia-overall-att-result") != Some(&Value::Bool(true)) {
+        return fail("NRAS overall result is not true".into());
+    }
+    match claims.get("eat_nonce").and_then(Value::as_str) {
+        Some(n) if n.to_ascii_lowercase() == nonce => {}
+        Some(_) => return fail("NRAS token nonce is not ours".into()),
+        None => return fail("NRAS overall token carries no nonce (eat_nonce)".into()),
+    }
+    Ok(GpuVerdict { pass: true, detail: format!("NRAS overall result true; {} token(s) signed by NVIDIA, nonce bound", tokens.len()) })
 }

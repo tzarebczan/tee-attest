@@ -2,7 +2,7 @@
 name = "tee-attest"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.91"
 description = "Verify confidential-inference enclaves (Intel TDX + NVIDIA GPU, dstack) per call, pin what you saw, seal prompts to the attested key, and check the enclave's signature on every reply. NEAR AI Cloud and Venice built in."
 license = "UNLICENSED"
 publish = false
@@ -47,8 +47,10 @@ anyhow = { version = "1", optional = true }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"], optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 dotenvy = "0.15"
+# Test-only: a throwaway ES384 key per run for the NRAS token tests (already in the tree via rustls).
+aws-lc-rs = "1"
 
 [[example]]
 name = "live"

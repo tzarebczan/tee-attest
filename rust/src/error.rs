@@ -34,11 +34,15 @@ pub enum Error {
     TransportStopped(String),
     #[error("{0}")]
     UnsupportedRequest(String),
-    /// The inference request could not be carried (DNS, connect, TLS — including a TLS pin
-    /// mismatch — or a reset). Not in SPEC §11, which has no code for it (the TypeScript
-    /// reference lets the platform's fetch error through). Retryable.
-    #[error("{0}")]
-    Network(String),
+    /// The inference request itself failed (DNS, connect, TLS, a broken body). The transport's
+    /// error is kept as the source. Retryable, except a TLS pin mismatch (`TLS_PIN_MISMATCH`):
+    /// the gateway presented a key other than the attested one, and trying again will not help.
+    #[error("{message}")]
+    Network {
+        message: String,
+        #[source]
+        cause: crate::http::HttpError,
+    },
 }
 
 impl Error {
@@ -56,7 +60,7 @@ impl Error {
             Error::ReplyUnsealed(_) => "reply_unsealed",
             Error::TransportStopped(_) => "transport_stopped",
             Error::UnsupportedRequest(_) => "unsupported_request",
-            Error::Network(_) => "network_error",
+            Error::Network { .. } => "network_error",
         }
     }
 
@@ -64,7 +68,8 @@ impl Error {
     pub fn retryable(&self) -> bool {
         match self {
             Error::EvidenceUnavailable { retryable, .. } => *retryable,
-            Error::VerifierUnavailable(_) | Error::Network(_) => true,
+            Error::VerifierUnavailable(_) => true,
+            Error::Network { cause, .. } => !cause.pin_mismatch,
             _ => false,
         }
     }
