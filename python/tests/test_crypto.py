@@ -83,3 +83,39 @@ def test_looks_encrypted():
     assert not looks_encrypted("04" + "AB" * 92)
     assert looks_encrypted("04" + "ab" * 92)
     assert not looks_encrypted(None)
+
+
+SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+
+
+def _signed(text="hello"):
+    secret = bytes.fromhex(VECTORS["e2ee"][0]["recipient_secret"])
+    address = eth_address(bytes.fromhex(E2eeSession.from_secret(secret).public_key_hex))
+    return sign_eip191(text, secret), address
+
+
+@pytest.mark.parametrize("v", [2, 3, 26, 29, 35, 255])
+def test_refuses_v_outside_0_1_27_28(v):
+    signature, _ = _signed()
+    with pytest.raises(ValueError, match="v"):
+        recover_eip191_signer("hello", signature[:-2] + f"{v:02x}")
+
+
+def test_accepts_high_s_with_parity_flipped():
+    signature, address = _signed()
+    raw = bytes.fromhex(signature)
+    s = int.from_bytes(raw[32:64], "big")
+    v = raw[64]
+    high = raw[:32] + (SECP256K1_N - s).to_bytes(32, "big") + bytes([55 - v])  # 27 <-> 28
+    assert recover_eip191_signer("hello", high.hex()) == address
+    # The same high s without the parity flip recovers someone else (or nobody).
+    wrong = raw[:32] + (SECP256K1_N - s).to_bytes(32, "big") + bytes([v])
+    try:
+        assert recover_eip191_signer("hello", wrong.hex()) != address
+    except ValueError:
+        pass
+
+
+def test_session_repr_shows_no_secret():
+    session = new_e2ee_session()
+    assert "secret" not in repr(session) and session.public_key_hex in repr(session)

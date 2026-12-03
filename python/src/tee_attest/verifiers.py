@@ -94,25 +94,32 @@ def dcap_verifier(pccs_url: str = INTEL_PCS_URL, collateral_ttl: float = 3600.0)
     """
     import dcap_qvl  # type: ignore[import-untyped]
 
-    cache: dict[str, tuple[float, Any]] = {}
-    lock = asyncio.Lock()
+    # One fetch per platform at a time: concurrent cold misses share it (Intel PCS throttles bursts).
+    cache: dict[str, tuple[float, asyncio.Future[Any]]] = {}
 
-    async def collateral_for(raw: bytes, key: str) -> Any:
-        async with lock:
-            hit = cache.get(key)
-            if hit and time.monotonic() - hit[0] <= collateral_ttl:
-                return hit[1]
+    async def fetch(raw: bytes) -> Any:
         try:
-            collateral = await dcap_qvl.get_collateral(pccs_url, raw)
+            return await dcap_qvl.get_collateral(pccs_url, raw)
         except Exception as error:  # dcap-qvl surfaces every failure as ValueError
             message = str(error)
             if _looks_like_network(message):
                 raise TeeError("verifier_unavailable", f"Intel collateral unavailable: {message}", retryable=True) from error
             raise ValueError(message) from error
-        if collateral_ttl > 0:
-            async with lock:
-                cache[key] = (time.monotonic(), collateral)
-        return collateral
+
+    async def collateral_for(raw: bytes, key: str) -> Any:
+        hit = cache.get(key)
+        if hit is not None and (not hit[1].done() or time.monotonic() - hit[0] <= collateral_ttl):
+            return await asyncio.shield(hit[1])
+        entry = (time.monotonic(), asyncio.ensure_future(fetch(raw)))
+        cache[key] = entry
+
+        def settled(future: asyncio.Future[Any]) -> None:
+            # Evict a failed fetch (only if it is still the entry), and everything when caching is off.
+            if (future.cancelled() or future.exception() is not None or collateral_ttl <= 0) and cache.get(key) is entry:
+                del cache[key]
+
+        entry[1].add_done_callback(settled)
+        return await asyncio.shield(entry[1])
 
     async def verify(quote_hex: str) -> QuoteFacts:
         raw = from_hex(quote_hex)
@@ -147,17 +154,21 @@ def nras_verifier(
     http: httpx.AsyncClient | None = None,
     jwks_ttl: float = 3600.0,
 ) -> GpuEvidenceVerifier:
-    """NVIDIA Remote Attestation Service.
+    """NVIDIA Remote Attestation Service (spec §4).
 
-    Every returned token is checked here against NVIDIA's published JWKS (ES384, fixed issuer),
-    the overall result must be true, and the token's ``eat_nonce`` (when present) must be ours.
+    The response must be exactly ``[["JWT", overall], {"GPU-0": token, ...}]``. Every token is
+    checked against NVIDIA's published JWKS, fetched directly from NVIDIA (ES384, fixed issuer,
+    ``exp`` required, key chosen by ``kid``), the overall result must be true and its
+    ``eat_nonce`` must be our nonce. A key set that cannot be fetched or parsed is
+    ``verifier_unavailable``.
     """
-    jwks_cache: dict[str, tuple[float, jwt.PyJWKSet]] = {}
+    jwks_cache: dict[str, tuple[float, list[jwt.PyJWK]]] = {}
 
     def client() -> httpx.AsyncClient:
         return http if http is not None else httpx.AsyncClient(timeout=60.0)
 
-    async def keys(c: httpx.AsyncClient, refresh: bool = False) -> jwt.PyJWKSet:
+    async def keys(c: httpx.AsyncClient, refresh: bool = False) -> list[jwt.PyJWK]:
+        """NVIDIA's signing keys. A key set that cannot be fetched or parsed is ``verifier_unavailable``."""
         hit = jwks_cache.get(jwks_url)
         if hit and not refresh and time.monotonic() - hit[0] < jwks_ttl:
             return hit[1]
@@ -167,16 +178,36 @@ def nras_verifier(
             raise TeeError("verifier_unavailable", f"NVIDIA JWKS unreachable: {error!r}", retryable=True) from error
         if response.status_code != 200:
             raise TeeError("verifier_unavailable", f"NVIDIA JWKS HTTP {response.status_code}", retryable=True)
-        key_set = jwt.PyJWKSet.from_dict(response.json())
-        jwks_cache[jwks_url] = (time.monotonic(), key_set)
-        return key_set
+        try:
+            document = response.json()
+            if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
+                raise ValueError("no keys array")
+            found = [
+                key
+                for key in jwt.PyJWKSet.from_dict(document).keys
+                # Signing keys only: a key published for another use is not one to verify with.
+                if key.public_key_use in (None, "sig") and key.algorithm_name == "ES384"
+            ]
+            if not found:
+                raise ValueError("no ES384 signing keys")
+        except (ValueError, TypeError, jwt.PyJWKError, jwt.PyJWKSetError) as error:
+            raise TeeError("verifier_unavailable", f"NVIDIA JWKS could not be parsed: {error}", retryable=True) from error
+        jwks_cache[jwks_url] = (time.monotonic(), found)
+        return found
 
-    def key_for(key_set: jwt.PyJWKSet, token: str) -> jwt.PyJWK | None:
-        kid = jwt.get_unverified_header(token).get("kid")
-        for key in key_set.keys:
-            if kid is None or key.key_id == kid:
-                return key
-        return None
+    def key_for(key_set: list[jwt.PyJWK], kid: str) -> list[jwt.PyJWK]:
+        return [key for key in key_set if key.key_id == kid]
+
+    def shape(parsed: Any) -> list[str] | None:
+        """Exactly ``[["JWT", overall], {"GPU-0": token, ...}]``; every token a string."""
+        if not (isinstance(parsed, list) and len(parsed) == 2):
+            return None
+        head, detached = parsed
+        if not (isinstance(head, list) and len(head) == 2 and head[0] == "JWT" and isinstance(head[1], str) and head[1]):
+            return None
+        if not (isinstance(detached, dict) and detached and all(isinstance(t, str) and t for t in detached.values())):
+            return None
+        return [head[1], *detached.values()]
 
     async def verify(payload: str, nonce: str) -> GpuVerdict:
         try:
@@ -197,31 +228,32 @@ def nras_verifier(
             if response.status_code != 200:
                 return GpuVerdict(False, f"NRAS rejected the evidence (HTTP {response.status_code})")
             try:
-                # [["JWT", overall], {"GPU-0": token, ...}]
-                parsed = response.json()
-                overall = parsed[0][1]
-                detached = list((parsed[1] if len(parsed) > 1 else {}).values())
-                if not isinstance(overall, str):
-                    raise ValueError("no overall token")
-                tokens = [overall, *(t for t in detached if isinstance(t, str))]
-            except (ValueError, TypeError, KeyError, IndexError, AttributeError):
-                return GpuVerdict(False, "NRAS response was not understood")
+                tokens = shape(response.json())
+            except ValueError:
+                tokens = None
+            if tokens is None:
+                return GpuVerdict(False, 'NRAS response is not [["JWT", overall], {gpu: token, ...}] with string tokens')
             key_set = await keys(c)
             claims: dict[str, Any] = {}
             for i, token in enumerate(tokens):
                 try:
-                    key = key_for(key_set, token)
-                    if key is None:  # NVIDIA may have rotated: refresh once
+                    kid = jwt.get_unverified_header(token).get("kid")
+                    if not isinstance(kid, str) or not kid:
+                        return GpuVerdict(False, "an NRAS token names no key (kid)")
+                    found = key_for(key_set, kid)
+                    if not found:  # NVIDIA may have rotated: refresh once
                         key_set = await keys(c, refresh=True)
-                        key = key_for(key_set, token)
-                    if key is None:
+                        found = key_for(key_set, kid)
+                    if not found:
                         return GpuVerdict(False, "an NRAS token names a key NVIDIA does not publish")
+                    if len(found) > 1:
+                        return GpuVerdict(False, "an NRAS token's key id matches several published keys")
                     decoded = jwt.decode(
                         token,
-                        key=key,
+                        key=found[0],
                         algorithms=["ES384"],
                         issuer=NRAS_ISSUER,
-                        options={"verify_aud": False, "require": ["iss"]},
+                        options={"verify_aud": False, "require": ["iss", "exp"]},
                         leeway=60,
                     )
                 except jwt.PyJWTError as error:
@@ -234,10 +266,11 @@ def nras_verifier(
         if claims.get("x-nvidia-overall-att-result") is not True:
             return GpuVerdict(False, "NRAS overall result is not true")
         token_nonce = claims.get("eat_nonce")
-        token_nonce = token_nonce.lower() if isinstance(token_nonce, str) else None
-        if token_nonce is not None and token_nonce != nonce:
+        if not isinstance(token_nonce, str):
+            return GpuVerdict(False, "NRAS overall token carries no eat_nonce string")
+        if token_nonce.lower() != nonce:
             return GpuVerdict(False, "NRAS token nonce is not ours")
-        return GpuVerdict(True, f"NRAS overall result true; {len(tokens)} token(s) signed by NVIDIA{', nonce bound' if token_nonce else ''}")
+        return GpuVerdict(True, f"NRAS overall result true; {len(tokens)} token(s) signed by NVIDIA, nonce bound")
 
     return verify
 

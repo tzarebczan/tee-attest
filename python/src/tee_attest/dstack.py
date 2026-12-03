@@ -8,7 +8,7 @@ import struct
 from dataclasses import dataclass
 from typing import Any
 
-from ._hex import from_hex
+from ._hex import from_hex, strip0x
 
 __all__ = ["DstackEvent", "compose_hash_of", "decode_event_log", "event_value", "replay_rtmr3"]
 
@@ -22,27 +22,48 @@ class DstackEvent:
     event_payload: str
 
 
-def _is_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+def _as_int(value: Any, low: int, high: int) -> int | None:
+    """A JSON number with no fractional part in [low, high), else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None
+        value = int(value)
+    if not isinstance(value, int) or not low <= value < high:
+        return None
+    return value
+
+
+def _is_hex(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        from_hex(value)
+    except ValueError:
+        return False
+    return True
 
 
 def decode_event_log(value: Any) -> list[DstackEvent]:
-    """Parse a dstack event log (a list, or JSON text of one). Raises ValueError when malformed."""
+    """Parse a dstack event log (a list, or JSON text of one). Raises ValueError when malformed.
+
+    ``imr`` is an integer 0..3, ``event_type`` an integer 0..2^32-1 (JSON numbers with no
+    fractional part), ``digest`` and ``event_payload`` hex (an optional ``0x`` is ignored).
+    """
     items = json.loads(value) if isinstance(value, str) else value
     if not isinstance(items, list):
         raise ValueError("the event log is not a list")
     events: list[DstackEvent] = []
     for item in items:
-        if not (
-            isinstance(item, dict)
-            and _is_int(item.get("imr"))
-            and _is_int(item.get("event_type"))
-            and isinstance(item.get("digest"), str)
-            and isinstance(item.get("event"), str)
-            and isinstance(item.get("event_payload"), str)
-        ):
+        if not isinstance(item, dict):
+            raise ValueError("an event in the log is not an object")
+        imr = _as_int(item.get("imr"), 0, 4)
+        event_type = _as_int(item.get("event_type"), 0, 2**32)
+        digest, name, payload = item.get("digest"), item.get("event"), item.get("event_payload")
+        if imr is None or event_type is None or not _is_hex(digest) or not isinstance(name, str) or not _is_hex(payload):
             raise ValueError("an event in the log is malformed")
-        events.append(DstackEvent(item["imr"], item["event_type"], item["digest"], item["event"], item["event_payload"]))
+        events.append(DstackEvent(imr, event_type, strip0x(str(digest)), name, strip0x(str(payload))))
     return events
 
 
@@ -56,9 +77,9 @@ def replay_rtmr3(events: list[DstackEvent]) -> str:
         if event.imr != 3:
             continue
         computed = hashlib.sha384(
-            struct.pack("<I", event.event_type & 0xFFFFFFFF) + b":" + event.event.encode() + b":" + from_hex(event.event_payload)
+            struct.pack("<I", event.event_type) + b":" + event.event.encode() + b":" + from_hex(event.event_payload)
         ).digest()
-        if event.digest and event.digest.lower() != computed.hex():
+        if event.digest and event.digest != computed.hex():
             raise ValueError(f'event log digest mismatch for RTMR3 event "{event.event}"')
         rtmr = hashlib.sha384(rtmr + computed).digest()
     return rtmr.hex()

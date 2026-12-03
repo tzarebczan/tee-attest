@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from Crypto.Hash import keccak
 from cryptography.exceptions import InvalidSignature, InvalidTag
@@ -142,13 +142,23 @@ def _recover(digest: bytes, r: int, s: int, recovery: int) -> bytes:
 
 
 def recover_eip191_signer(text: str, signature: str) -> str:
-    """Recover the signer address of an EIP-191 personal message. ``signature`` is r||s||v hex (65 bytes)."""
+    """Recover the signer address of an EIP-191 personal message.
+
+    ``signature`` is r||s||v hex (65 bytes) with ``v`` in {0, 1, 27, 28}; any other ``v`` is
+    malformed. A high-``s`` signature is accepted: ``s`` is normalised to ``n - s`` and the
+    recovery parity flipped before recovery (spec/SPEC.md §9).
+    """
     raw = from_hex(signature)
     if len(raw) != 65:
         raise ValueError("signature is not 65 bytes")
     v = raw[64]
+    if v not in (0, 1, 27, 28):
+        raise ValueError(f"signature v {v} is not 0, 1, 27 or 28")
     recovery = v - 27 if v >= 27 else v
-    public = _recover(_eip191_digest(text), int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:64], "big"), recovery)
+    r, s = int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:64], "big")
+    if 0 < s < _N and s > _N // 2:
+        s, recovery = _N - s, recovery ^ 1
+    public = _recover(_eip191_digest(text), r, s, recovery)
     return eth_address(public)
 
 
@@ -187,7 +197,7 @@ def _derive_key(secret: ec.EllipticCurvePrivateKey, peer_public: bytes) -> bytes
 class E2eeSession:
     """A fresh key pair for one request: replies are sealed to its public half."""
 
-    secret_key: ec.EllipticCurvePrivateKey
+    secret_key: ec.EllipticCurvePrivateKey = field(repr=False)
     public_key_hex: str  # 04||x||y
 
     @classmethod

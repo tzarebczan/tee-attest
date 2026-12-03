@@ -31,20 +31,32 @@ class ReplyEvent:
 
 
 def top_id(value: Any) -> str | None:
+    """The reply id of a JSON reply: a non-empty string, else None."""
     reply_id = value.get("id") if isinstance(value, dict) else None
-    return reply_id if isinstance(reply_id, str) else None
+    return reply_id if isinstance(reply_id, str) and reply_id else None
 
 
 class ReplyReader:
-    """Reads a reply stream into events as text arrives. Refuses data that is not JSON,
-    anything after the end, and events naming different replies."""
+    """Reads a reply stream into events as text arrives. Refuses data that is not JSON and
+    anything after the end.
+
+    ``id`` is the reply id every event names, or None when there is none, when one is empty
+    or not a string, or when events name different replies (``mixed``): such a reply cannot be
+    tied to one signature, so its binding is ``none`` (spec §9). Events with no ``id`` at all
+    (e.g. a usage-only chunk) are not counted.
+    """
 
     def __init__(self) -> None:
         self._buffer = ""
         self._data: list[str] | None = None
         self._events: list[ReplyEvent] = []
         self._ended = False
-        self.id: str | None = None
+        self._id: str | None = None
+        self.mixed = False
+
+    @property
+    def id(self) -> str | None:
+        return None if self.mixed or not self._id else self._id
 
     def _take(self, data: str) -> None:
         if self._ended:
@@ -57,11 +69,12 @@ class ReplyReader:
             value = json.loads(data)
         except ValueError:
             raise _malformed("a part of it is not JSON.") from None
-        reply_id = top_id(value)
-        if reply_id is not None:
-            if self.id is not None and reply_id != self.id:
-                raise _malformed("its parts name different replies.")
-            self.id = reply_id
+        if isinstance(value, dict) and value.get("id") is not None:
+            reply_id = value["id"]
+            if not isinstance(reply_id, str) or not reply_id or (self._id is not None and reply_id != self._id):
+                self.mixed = True
+            elif self._id is None:
+                self._id = reply_id
         self._events.append(ReplyEvent(False, value))
 
     def _line(self, line: str) -> None:
@@ -73,8 +86,7 @@ class ReplyReader:
         if line.startswith(":"):
             return
         name, _, value = line.partition(":")
-        if value.startswith(" "):
-            value = value[1:]
+        value = value.removeprefix(" ")
         if name == "data":
             (self._data if self._data is not None else self._set_data()).append(value)
 

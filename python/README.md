@@ -1,18 +1,32 @@
 # tee-attest (Python)
 
-Verify confidential-inference enclaves yourself (Intel TDX + NVIDIA GPU, dstack), on every
-call: a fresh nonce, every check named and reported, measurement pins, prompts sealed to
+Verify confidential-inference enclaves yourself (Intel TDX + NVIDIA GPU, dstack): a fresh
+nonce per attestation, every check named and reported, measurement pins, prompts sealed to
 the attested key, and the enclave's signature checked on each reply. NEAR AI Cloud and
 Venice are built in; other providers plug in.
 
-This is the Python implementation of [`spec/SPEC.md`](../spec/SPEC.md). It passes the
-shared vectors in `spec/vectors/`. Async (asyncio + httpx), typed (`py.typed`), Python 3.11+.
+By default one passing attestation is reused for 10 minutes (`attest=600.0`); pass
+`attest="per-call"` for a fresh nonce on every request. Default measurement pins live in
+memory and reset when the process exits; use `FilePins(path)` for continuity.
+
+This is the Python implementation of [`spec/SPEC.md`](../spec/SPEC.md) (version 2). It
+passes the shared vectors in `spec/vectors/`. Async (asyncio + httpx), typed (`py.typed`),
+Python 3.11+.
 
 ## Install
 
+The repository is private, so install from Git over SSH, pinned to a commit:
+
 ```sh
-uv add tee-attest          # or: pip install tee-attest  (from this directory: uv pip install ./python)
+uv add "tee-attest @ git+ssh://git@github.com/tzarebczan/tee-attest.git@<commit>#subdirectory=python"
+uv add openai   # only if you use the OpenAI SDK example below
 ```
+
+Replace `<commit>` with a full commit hash. uv runs `git` for this, so `git` must be able to
+reach the repository: an SSH key loaded in your agent that GitHub accepts
+(`ssh -T git@github.com` should greet you), or a credential helper for HTTPS
+(`gh auth setup-git`, then use `git+https://github.com/...`). From a checkout of this
+repository, `uv pip install ./python` from the repository root works too.
 
 Dependencies: `dcap-qvl` (Phala's Rust Intel DCAP verifier, Python bindings), `cryptography`
 (secp256k1 ECDH, HKDF, AES-GCM, X.509), `pycryptodome` (keccak-256), `PyJWT[crypto]`
@@ -21,83 +35,195 @@ Dependencies: `dcap-qvl` (Phala's Rust Intel DCAP verifier, Python bindings), `c
 ## Quick start
 
 ```python
-import asyncio, os
-from tee_attest import Attestor, AttestedClient, near
+import asyncio
+import os
+import sys
 
-async def main():
-    attestor = Attestor()                      # Intel DCAP via Intel PCS, NVIDIA NRAS, TLS observation
-    provider = near(os.environ["NEAR_API_KEY"])
+from tee_attest import AttestedClient, Attestor, TeeError, near
 
-    attestation = await attestor.attest(provider, "Qwen/Qwen3.8-27B")
-    print(attestation.report)                  # every check, per enclave
+MODEL = "Qwen/Qwen3.8-27B"
 
-    client = AttestedClient(attestor, provider)  # e2ee, attest every 10 min, await signatures
-    reply = await client.chat_completions({
-        "model": "Qwen/Qwen3.8-27B",
-        "messages": [{"role": "user", "content": "Hello"}],
-    })
-    print(reply["choices"][0]["message"]["content"], client.last.binding)  # "exact"
+
+async def main() -> int:
+    api_key = os.environ.get("NEAR_API_KEY")
+    if not api_key:
+        print("Set NEAR_API_KEY", file=sys.stderr)
+        return 2
+    attestor = Attestor()  # Intel DCAP via Intel PCS, NVIDIA NRAS, TLS observation
+    provider = near(api_key)
+    # e2ee, one attestation reused for 10 minutes, signatures awaited, "exact" required.
+    client = AttestedClient(attestor, provider)
+    try:
+        reply = await client.chat_completions({"model": MODEL, "messages": [{"role": "user", "content": "Hello"}]})
+    except TeeError as error:  # attestation, sealing or signature failure: nothing to trust
+        print(f"refused [{error.code}, retryable={error.retryable}]: {error}", file=sys.stderr)
+        return 1
+    finally:
+        await client.aclose()
+        await attestor.aclose()
+    # Only reached when the reply passed: in "await" mode an unverified reply raises above.
+    print(reply["choices"][0]["message"]["content"])
+    print(client.attestation.report if client.attestation else "")  # every check, per enclave
+    return 0
+
+
+sys.exit(asyncio.run(main()))
+```
+
+`chat_completions` raises `httpx.HTTPStatusError` for an upstream HTTP error (for example
+402 when the account has no credit); catch it next to `TeeError` if you want to report it.
+
+### With the OpenAI SDK
+
+Hand the SDK the attested transport. Turn the SDK's retries off: a signature failure is
+found after the model has run, and a retry would send the prompt again.
+
+```python
+import asyncio
+import os
+
+import httpx
+import openai
+
+from tee_attest import AttestedClient, Attestor, TeeError, near
+
+
+async def main() -> None:
+    api_key = os.environ["NEAR_API_KEY"]
+    attestor = Attestor()
+    provider = near(api_key)
+    client = AttestedClient(attestor, provider)
+    sdk = openai.AsyncOpenAI(
+        base_url=provider.base_url,
+        api_key=api_key,  # the SDK's own Authorization header is the one sent
+        http_client=httpx.AsyncClient(transport=client.transport()),
+        max_retries=0,
+    )
+    try:
+        reply = await sdk.chat.completions.create(model="Qwen/Qwen3.8-27B", messages=[{"role": "user", "content": "Hello"}])
+        print(reply.choices[0].message.content, client.last.binding if client.last else None)
+    except Exception as error:
+        # TeeError comes through as is; an SDK version that wraps it keeps it as the cause.
+        tee = error if isinstance(error, TeeError) else error.__cause__
+        if not isinstance(tee, TeeError):
+            raise
+        print(f"refused [{tee.code}]: {tee}")
+    finally:
+        await sdk.close()  # closes the transport, which settles background checks
+        await attestor.aclose()
+
 
 asyncio.run(main())
 ```
 
-With the OpenAI SDK, hand it the attested transport:
-
-```python
-import httpx, openai
-oa = openai.AsyncOpenAI(base_url=provider.base_url, api_key=os.environ["NEAR_API_KEY"],
-                        http_client=httpx.AsyncClient(transport=client.transport()))
-```
-
-Only `.../chat/completions` under the provider's base URL is carried; anything else raises
-`TeeError("unsupported_request")`. Nothing is sent before attestation passes.
+Only `POST {base path}/chat/completions` on the provider's origin is carried (the path must
+match exactly); anything else raises `TeeError("unsupported_request")`. Inference requests
+never follow redirects. Nothing is sent before attestation passes, and a request shape the
+codec cannot seal is refused before anything is sent.
 
 ## API
 
 **`Attestor(verifiers=None, policy=Policy(), measurements=MeasurementPolicy(), http=None, on_receipt=None, observe_gateway_tls=None)`**
-- `await attest(provider, model) -> Attestation`: fresh nonce, every enclave verified
-  concurrently, measurement policy applied. Raises `AttestationRejected` (`.failures`,
-  `.report`, code `attestation_rejected` or `measurements_changed`).
-- `await attest_cached(provider, model, ttl_seconds)`: reuses a passing result; concurrent
-  callers share one in-flight attestation; rejections are never cached.
-- `invalidate(provider=None, model=None)`.
+- `await attest(provider, model, observe_tls=None) -> Attestation`: fresh nonce, every enclave
+  verified concurrently, measurement policy applied. Raises `AttestationRejected` (`.failures`,
+  `.report`, code `attestation_rejected`, `measurements_changed` or `evidence_malformed`).
+  `observe_tls` asks for the gateway's `tls-observed` check (needed only to pin TLS).
+- `await attest_cached(provider, model, ttl_seconds, observe_tls=None)`: reuses a passing
+  result; concurrent callers share one in-flight attestation; rejections are never cached;
+  `ttl_seconds=0` never reuses anything.
+- `invalidate(provider=None, model=None)`: a flight already running still answers its
+  waiters but is not cached.
+- `Attestation` and everything in it is immutable (frozen dataclasses and tuples).
+- Every attempt emits exactly one `AttestationReceipt`, including evidence, verifier and pin
+  store failures (`ok=False`, `failures=("<code>: <message>",)`).
 
 **`verify_enclave(report, role, nonce, verifiers, policy=DEFAULT_POLICY, tls_host=None) -> VerifiedEnclave`**:
 the checks of SPEC §5 (`quote`, `tcb`, `no-debug`, `nonce`, `signer-binding`, `key-binding`,
 `tls-observed`, `rtmr3`, `compose`, `gpu`), each a `Check(name, ok, detail, optional)`.
+Malformed evidence raises `TeeError("evidence_malformed")`; the attestor turns that into a
+failed enclave so one bad replica does not abort its siblings.
 
-**`Policy(allowed_tcb_statuses=("UpToDate",), require_gpu=True, optional_checks=())`**
+**`Policy(allowed_tcb_statuses=("UpToDate",), require_gpu=True, optional_checks=())`**: only
+`tcb`, `rtmr3`, `compose` and `gpu` may be optional; naming a trust anchor (`quote`,
+`no-debug`, `nonce`, `signer-binding`, `key-binding`, `tls-observed`, `measurements`) raises
+`unsupported_request`.
+
+**Measurements** are measured values only: `mr_td` from the quote; `compose_hash` only when
+`rtmr3` and `compose` passed; `os_image_hash` and `app_id` only from the replayed RTMR3 log.
+The report's `info.*` claims never fill them. Until a provider's log carries an
+`os-image-hash` event, allowlist a reviewed `mr_td` or `compose_hash` instead.
 
 **`MeasurementPolicy(allow=None, pins=None, accept_new=False, decide=None)`**: `allow` is a
-list of `AllowRule(mr_td=, compose_hash=, os_image_hash=)`; `pins` is a `PinStore`
-(`MemoryPins()` by default, `FilePins(path)`, anything with `get`/`set`, or `"off"`);
-`decide(DecideInput) -> bool` (may be async) has the final say.
+list of `AllowRule(mr_td=, compose_hash=, os_image_hash=)` (at least one field; a field never
+matches an unmeasured, empty value); `pins` is a `PinStore` (`MemoryPins()` by default,
+reset at process exit; `FilePins(path)`, anything with `get`/`set`, or `"off"`);
+`decide(DecideInput) -> bool` (may be async) is called only for enclaves the earlier rules
+accepted, with `first_use` for that enclave's own pin key, and can only veto. Pins are written
+only when the whole attestation is accepted; reading, judging and writing one store is
+serialised within the process. `FilePins` writes snake_case, reads camelCase too, and
+replaces the file atomically through a uniquely named sibling temp file.
 
 **`Verifiers(tdx_quote, gpu_evidence, tls_spki=None)`**; `default_verifiers(pccs_url=INTEL_PCS_URL, ...)`,
-`dcap_verifier(pccs_url, collateral_ttl)`, `nras_verifier(url, jwks_url, http)`, `tls_spki(host)`.
-Unreachable Intel collateral, NRAS or JWKS raise `TeeError("verifier_unavailable", retryable=True)`;
-a quote Intel rejects is a failed `quote` check.
+`dcap_verifier(pccs_url, collateral_ttl)` (concurrent cold misses share one collateral fetch),
+`nras_verifier(url, jwks_url, http)`, `tls_spki(host)`. Unreachable Intel collateral, NRAS, or a
+JWKS that cannot be fetched or parsed raise `TeeError("verifier_unavailable", retryable=True)`;
+a quote Intel rejects is a failed `quote` check. NRAS answers must be exactly
+`[["JWT", overall], {gpu: token, ...}]`; every token is verified (key by `kid`, `exp` required)
+and the overall token's `eat_nonce` must be our nonce.
 
-**`AttestedClient(attestor, provider, wire=None, attest=600.0, signatures="await", require=None, on_unverified="stop", http=None, pinned_client_factory=None, signature_waits=...)`**
+**`AttestedClient(attestor, provider, wire=None, attest=600.0, signatures="await", require=None, on_unverified="stop", http=None, pinned_client_factory=None, signature_waits=(0.5, 1, 2, 3, 5, 8, 13), read_deadline=120.0)`**
+- Every option is validated when the client is built; a bad value raises `unsupported_request`.
 - `wire`: `"e2ee"` (default when offered: `nearai-v3` for NEAR, `dstack-v1` for Venice) or
-  `"tls-pinned-gateway"` (NEAR; the connection only completes with the SPKI the gateway attested).
-- `attest`: `"per-call"` or a TTL in seconds. `signatures`: `"await"`, `"background"`, `"off"`.
-  `require`: `"exact"` (default where bytes are preserved, NEAR) or `"signer"` (Venice).
-- `await chat_completions(body) -> dict` (non-stream; the SSE that e2ee forces is aggregated),
-  `stream_chat_completions(body)` (async iterator of chunks), `await post_chat(body) -> httpx.Response`,
-  `await send(url, body_bytes, headers)`, `transport()`, `await settle() -> Stats`,
-  `.last: ReplyProof`, `.attestation`, `.stats`.
-- `dstack-v1` seals message content only, so requests carrying `tools`/`tool_calls` are
-  refused (`unsupported_request`); the TypeScript tools-in-text shim is not ported. Use NEAR
-  (`nearai-v3` seals tool definitions and calls) for tools.
+  `"tls-pinned-gateway"` (NEAR; the connection only completes with the SPKI the gateway
+  attested). The pinned wire needs an `https` provider URL (checked when built and at every
+  dispatch), uses a client built from fixed settings (no proxies or environment) and refuses
+  redirects.
+- `attest`: `"per-call"` or a TTL in seconds (default 600, i.e. 10 minutes; 0 means no reuse).
+- `signatures`: `"await"` (hold the reply until checked), `"background"` (hand it over, check
+  after; `read_deadline` seconds from dispatch for the reply to be read, else the check ends
+  `none`, "incomplete"), `"off"`. `signature_waits` are the seconds between signature polls
+  (the defaults add up to 32.5 s, plus HTTP time and any `Retry-After`).
+- `require`: `"exact"` (default for every provider) or `"signer"`. `signer` proves only that
+  an attested key signed some text, not that this reply came from it: never execute tool calls
+  on it.
+- `await chat_completions(body) -> dict` (non-stream; the SSE that e2ee forces is folded into
+  one completion), `stream_chat_completions(body)` (async iterator of chunks),
+  `await post_chat(body) -> httpx.Response`, `await send(url, body_bytes, headers)`,
+  `transport()`, `await settle() -> Stats` (waits for every background check, including ones
+  registered while it waits), `.stats`.
+- `.last` and `.attestation` are diagnostic: they hold the most recent call's proof and
+  attestation, and a concurrent call can overwrite them. Use receipts for per-call records.
+- E2EE replies are buffered: in `await` mode the first streamed chunk arrives after the whole
+  reply was opened and its signature checked.
+- Hashes are over the raw bytes on the wire. Requests send `accept-encoding: identity`; a
+  reply with any other `content-encoding` gets binding `none` ("compressed reply").
+- A reply whose events carry an empty id, or different ids, gets binding `none`.
+
+**Codecs.** Each carries only the request shape SPEC §8.2 / §8.3 lists and refuses anything
+else (`unsupported_request`, naming the field) before anything is sent: for example
+`response_format` with a `json_schema` (it would travel readable) or legacy `functions`.
+- `nearai-v3` (NEAR) seals message content, names, reasoning, refusals, audio data, tool
+  definitions (including `parameters: null`, sealed as `"null"`) and tool calls, each bound to
+  your key and its field path. Model, sampling and routing fields stay visible. Use NEAR for
+  tool calls.
+- `dstack-v1` (Venice) seals message content only. Requests carrying `tools`, `tool_choice`,
+  tool calls, `name`, `audio` or `refusal` are refused; the TypeScript tools-in-text shim is
+  not ported.
+- **Venice limit (SPEC §13):** `dstack-v1` does not bind the reply key. Your key travels in a
+  header the enclave does not authenticate, so a relay can substitute its own key and read
+  the reply (and any prompt text the reply quotes). The request itself stays sealed. Use NEAR
+  when the answer is sensitive.
 
 **Errors**: `TeeError(code, message, retryable)` with `code` from SPEC §11:
 `evidence_unavailable`, `evidence_malformed`, `verifier_unavailable`, `attestation_rejected`,
 `measurements_changed`, `signature_unavailable`, `signature_mismatch`, `e2ee_failed`,
-`reply_unsealed`, `transport_stopped`, `unsupported_request`. Upstream HTTP errors (e.g. 402)
-come back as the `httpx.Response`; `chat_completions` raises `httpx.HTTPStatusError` for them.
+`reply_unsealed`, `transport_stopped`, `unsupported_request`, `network_error`. A failed
+inference request (DNS, connect, TLS, a broken body) is `network_error` with the httpx
+exception as `__cause__`; a TLS pin mismatch is a `network_error` that says `TLS_PIN_MISMATCH`
+and is not retryable. Upstream HTTP errors (e.g. 402) come back as the `httpx.Response`;
+`chat_completions` raises `httpx.HTTPStatusError` for them.
 
-**Receipts**: `on_receipt` gets an `AttestationReceipt` for every attestation and a
+**Receipts**: `on_receipt` gets an `AttestationReceipt` for every attestation attempt and a
 `ReplyReceipt` (binding, signer, hashes, response id) for every reply check.
 
 ## Adding a provider
@@ -106,12 +232,13 @@ Subclass `Provider` and fill in where evidence comes from and how the wire works
 pins, caching, sealing and signature logic are shared.
 
 ```python
-from tee_attest import Provider, Evidence, SignedText, E2eeWire, NEARAI_V3
+from tee_attest import NEARAI_V3, E2eeWire, Evidence, Provider, SignedText
 from tee_attest.providers import as_report, bearer, get_json
+
 
 class Acme(Provider):
     wires = ("e2ee",)
-    bytes_preserved = True                       # it forwards our bytes unchanged
+    bytes_preserved = True  # it forwards our bytes unchanged
     e2ee = E2eeWire(NEARAI_V3, lambda client, model: {"x-client-pub-key": client, "x-model-pub-key": model[2:]})
 
     def __init__(self, api_key):
@@ -131,9 +258,11 @@ class Acme(Provider):
 ## Development
 
 ```sh
-uv run pytest                # vectors + fake enclave/provider behaviour tests
-uv run python e2e/live.py    # live: NEAR + Venice, real Intel DCAP and NVIDIA NRAS (needs API keys)
+uv run pytest                                          # vectors + fake enclave/provider behaviour tests
+uv run --with mypy mypy src e2e                        # types
+uv run python e2e/live.py --env-file path/to/.env      # live: NEAR + Venice, real Intel DCAP and NVIDIA NRAS
 ```
 
-`e2e/live.py` reads `NEAR_API_KEY` / `VENICE_API_KEY` from the environment or a `.env` path
-given as its argument, never prints them, and writes `out/live-report.json`.
+`e2e/live.py` reads `NEAR_API_KEY` / `VENICE_API_KEY` from the environment, or from the
+`.env` file named with `--env-file` (no other file is read). It never prints them and
+writes `out/live-report.json`.

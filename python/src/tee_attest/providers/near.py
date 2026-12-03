@@ -12,6 +12,7 @@ import httpx
 
 from ..e2ee import NEARAI_V3
 from ..enclave import Role
+from ..errors import TeeError
 from .base import E2eeWire, Evidence, Provider, SignedText, Wire, as_report, bearer, get_json
 
 __all__ = ["NEAR_BASE_URL", "NearProvider", "near"]
@@ -50,11 +51,13 @@ class NearProvider(Provider):
         # The gateway is asked for its TLS binding; model enclaves, which sit behind it, for the plain signer binding.
         bound, plain = await asyncio.gather(self._report(model, nonce, True, http), self._report(model, nonce, False, http))
         gateway = bound.get("gateway_attestation")
-        models = plain.get("model_attestations") or []
-        return Evidence(
-            gateway=as_report("near", gateway) if gateway else None,
-            models=[as_report("near", r) for r in (models if isinstance(models, list) else [])],
-        )
+        models = plain.get("model_attestations")
+        # NEAR always fronts its models with an attested gateway: a model-only answer is not accepted.
+        if not isinstance(gateway, dict):
+            raise TeeError("evidence_malformed", "near: the response carries no gateway_attestation object")
+        if not isinstance(models, list) or not models:
+            raise TeeError("evidence_malformed", "near: model_attestations is not a non-empty array")
+        return Evidence(gateway=as_report("near", gateway), models=[as_report("near", r) for r in models])
 
     def signature_url(self, model: str, response_id: str) -> str:
         return f"{self.base_url}/signature/{quote(response_id, safe='')}?{urlencode({'model': model, 'signing_algo': 'ecdsa'})}"

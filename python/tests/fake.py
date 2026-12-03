@@ -3,6 +3,7 @@ event log; only Intel's and NVIDIA's signatures are stubbed."""
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -147,10 +148,23 @@ class FakeServer:
         plaintext_reply: bool = False,
         tool_call: bool = False,
         relay_tool_call: bool = False,
+        ids: tuple[str | None, str | None] | None = None,
+        gzip_reply: bool = False,
+        raw_reply: bytes | None = None,
     ) -> None:
         self.enclave = enclave
         self.codec = codec
-        self.options = {"tamper": tamper, "rogue": rogue_signer, "plain": plaintext_reply, "tool": tool_call, "relay_tool": relay_tool_call}
+        self.options: dict[str, Any] = {
+            "tamper": tamper,
+            "rogue": rogue_signer,
+            "plain": plaintext_reply,
+            "tool": tool_call,
+            "relay_tool": relay_tool_call,
+            "ids": ids,
+            "gzip": gzip_reply,
+            "raw": raw_reply,
+        }
+        self.methods: list[str] = []
         self.provider = FakeProvider(codec)
         self.calls = Calls()
         self.signatures: dict[str, dict[str, str]] = {}
@@ -167,9 +181,11 @@ class FakeServer:
             s = self.signatures.get(url.path.rsplit("/", 1)[1])
             return httpx.Response(200, json=s) if s else httpx.Response(404, text="not yet")
         self.calls.chat += 1
+        self.methods.append(request.method)
         body = request.content
         self.calls.last_body = body.decode()
         client_key = request.headers["x-client-pub-key"]
+        self.last_client_key = client_key
         req = json.loads(body)
         last = req["messages"][-1]["content"]
         try:
@@ -193,11 +209,19 @@ class FakeServer:
         else:
             chunks.append({"id": reply_id, "choices": [{"index": 0, "delta": {"role": "assistant", "content": word(f"you said: {heard[-40:]}")}}]})
         chunks.append({"id": reply_id, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if self.options["tool"] else "stop"}]})
+        if self.options["ids"] is not None:
+            for chunk, chunk_id in zip(chunks, self.options["ids"]):
+                chunk["id"] = chunk_id
         sse = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
         text = f"{req['model']}:{sha256_hex(body)}:{sha256_hex(sse)}"
         self.signatures[reply_id] = {"text": text, "signature": sign_eip191(text, self.rogue if self.options["rogue"] else self.enclave.secret)}
+        if self.options["raw"] is not None:
+            return httpx.Response(200, content=self.options["raw"], headers={"content-type": "text/event-stream"})
+        if self.options["gzip"]:
+            # Signed over the decoded text, sent compressed: never "exact".
+            return httpx.Response(200, content=gzip.compress(sse.encode()), headers={"content-type": "text/event-stream", "content-encoding": "gzip"})
         sent = sse.replace("[DONE]", "[DONE]\n\n") if self.options["tamper"] else sse
         return httpx.Response(200, text=sent, headers={"content-type": "text/event-stream"})
 
 
-__all__ = ["BASE", "DSTACK_V1", "NEARAI_V3", "FakeEnclave", "FakeServer", "facts_verifier", "stub_verifiers", "os"]
+__all__ = ["BASE", "DSTACK_V1", "NEARAI_V3", "FakeEnclave", "FakeProvider", "FakeServer", "facts_verifier", "os", "stub_verifiers"]

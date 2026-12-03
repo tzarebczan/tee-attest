@@ -1,15 +1,17 @@
 """Live end-to-end run against the real providers, Intel PCS and NVIDIA NRAS.
 
-    uv run python e2e/live.py [path/to/.env]
+    NEAR_API_KEY=... VENICE_API_KEY=... uv run python e2e/live.py
+    uv run python e2e/live.py --env-file path/to/.env
 
-Reads NEAR_API_KEY and VENICE_API_KEY from the environment, else from the .env file
-(default: ../zstack-security-scanner/.env next to this repository). Key values are never
-printed or written. Every step prints PASS / FAIL / SKIP; exits 1 on any FAIL. Writes
-out/live-report.json (results and receipts, no keys).
+Reads NEAR_API_KEY and VENICE_API_KEY from the environment, or from a .env file only when
+one is named with ``--env-file`` (the environment wins). No other file is ever read. Key
+values are never printed or written. Every step prints PASS / FAIL / SKIP; exits 1 on any
+FAIL, 2 on a usage error. Writes out/live-report.json (results and receipts, no keys).
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import dataclasses
 import json
@@ -34,16 +36,15 @@ from tee_attest import (
 )
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_ENV = HERE.parents[2] / "zstack-security-scanner" / ".env"
 NEAR_MODEL = os.environ.get("NEAR_MODEL", "Qwen/Qwen3.8-27B")
 VENICE_MODEL = os.environ.get("VENICE_MODEL", "e2ee-qwen3-8-27b")
 
 
-def load_keys(path: Path) -> dict[str, str]:
-    """Read only the two keys we need. Values stay in memory."""
+def load_keys(path: Path | None) -> dict[str, str]:
+    """Read only the two keys we need, from the environment and the named file. Values stay in memory."""
     wanted = {"NEAR_API_KEY", "VENICE_API_KEY"}
     keys = {k: os.environ[k] for k in wanted if os.environ.get(k)}
-    if path.exists():
+    if path is not None:
         for line in path.read_text().splitlines():
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -82,7 +83,13 @@ def ask(model: str, content: str, **extra: object) -> dict[str, object]:
 
 
 async def main() -> int:
-    keys = load_keys(Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_ENV)
+    parser = argparse.ArgumentParser(description="Live tee-attest run against NEAR AI Cloud and Venice.")
+    parser.add_argument("--env-file", type=Path, help="a .env file holding NEAR_API_KEY / VENICE_API_KEY (never printed)")
+    args = parser.parse_args()
+    if args.env_file is not None and not args.env_file.is_file():
+        print(f"--env-file {args.env_file} is not a file", file=sys.stderr)
+        return 2
+    keys = load_keys(args.env_file)
     print(f"keys present: NEAR={'NEAR_API_KEY' in keys} VENICE={'VENICE_API_KEY' in keys}\n", flush=True)
     http = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=20.0))
     attestor = Attestor(verifiers=default_verifiers(http=http), http=http, on_receipt=receipts.append)
@@ -103,8 +110,10 @@ async def main() -> int:
     async def near_chat() -> str:
         c = AttestedClient(attestor, near_p)
         body = await c.chat_completions(ask(NEAR_MODEL, "Reply with exactly the word: pong"))
-        needs(c.last is not None and c.last.binding == "exact", f"binding {c.last and c.last.binding}: {c.last and c.last.detail}")
-        return f"reply {json.dumps(body['choices'][0]['message']['content'])[:60]}; binding exact: {c.last.detail}"
+        last = c.last
+        needs(last is not None and last.binding == "exact", f"binding {last and last.binding}: {last and last.detail}")
+        assert last is not None
+        return f"reply {json.dumps(body['choices'][0]['message']['content'])[:60]}; binding exact: {last.detail}"
 
     await step("near e2ee (nearai-v3): sealed chat, reply bound by enclave signature over exact bytes", near_chat)
 
@@ -147,18 +156,26 @@ async def main() -> int:
         needs(r.status_code == 200, f"HTTP {r.status_code}")
         stats = await c.settle()
         needs(stats.exact == 1, f"stats {stats} {c.last and c.last.detail}")
-        spki = c.attestation.gateway.tls_spki_sha256 if c.attestation and c.attestation.gateway else ""
+        spki = (c.attestation.gateway.tls_spki_sha256 if c.attestation and c.attestation.gateway else None) or ""
         await c.aclose()
         return f"TLS pinned to {spki[:16]}…; reply {json.dumps(r.json()['choices'][0]['message']['content'])[:40]}; stats {dataclasses.asdict(stats)}"
 
     await step("near tls-pinned-gateway: TLS pinned to the attested gateway key, background signature check", near_pinned)
 
     async def near_wrong_pin() -> str:
+        # Attest first (so the failure below can only be the pin), then pin to a key that is not the gateway's.
+        attestation = await attestor.attest_cached(near_p, NEAR_MODEL, 600, observe_tls=True)
+        needs(attestation.gateway is not None and attestation.gateway.tls_spki_sha256 is not None, "no attested gateway key")
         c = AttestedClient(attestor, near_p, wire="tls-pinned-gateway", pinned_client_factory=lambda _: pinned_client("00" * 32))
         try:
             await c.chat_completions(ask(NEAR_MODEL, "Say hi."))
-        except httpx.ConnectError as error:
-            return f"refused before sending: {str(error)[:80]}"
+        except TeeError as error:
+            needs(error.code == "network_error", f"expected network_error, got {error.code}: {error}")
+            needs(not error.retryable, "a TLS pin mismatch must not be retryable")
+            needs("TLS_PIN_MISMATCH" in str(error), f"no TLS_PIN_MISMATCH in: {error}")
+            return f"refused before sending: [{error.code}, retryable={error.retryable}] {str(error)[:80]}"
+        finally:
+            await c.aclose()
         raise AssertionError("connected despite a wrong pin")
 
     await step("near tls-pinned-gateway: a wrong pin refuses to connect", near_wrong_pin)

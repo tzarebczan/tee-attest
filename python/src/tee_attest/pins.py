@@ -9,21 +9,25 @@ A deployment that matches none is rejected with ``measurements_changed`` until a
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import os
 import tempfile
-from dataclasses import dataclass
+import weakref
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Literal, Mapping, Protocol, Sequence
 
 from .enclave import Measurements, Role
+from .errors import TeeError
 
 __all__ = [
     "AllowRule",
     "DecideInput",
     "FilePins",
+    "Judgement",
     "MeasurementPolicy",
     "MeasurementVerdict",
     "MemoryPins",
@@ -31,6 +35,7 @@ __all__ = [
     "PinStore",
     "judge_measurements",
     "pin_key",
+    "pin_lock",
 ]
 
 
@@ -125,18 +130,25 @@ class FilePins:
 
 @dataclass(frozen=True)
 class AllowRule:
-    """Fields left as None match anything."""
+    """Fields left as None match anything; a field never matches an empty (unmeasured) value.
+    A rule with no fields is refused (``unsupported_request``)."""
 
     mr_td: str | None = None
     compose_hash: str | None = None
     os_image_hash: str | None = None
 
+    def __post_init__(self) -> None:
+        values = (self.mr_td, self.compose_hash, self.os_image_hash)
+        if all(v is None for v in values):
+            raise TeeError("unsupported_request", "an allow rule needs at least one of mr_td, compose_hash, os_image_hash")
+        if any(v is not None and not isinstance(v, str) for v in values):
+            raise TeeError("unsupported_request", "allow rule fields are hex strings")
+
     def matches(self, m: Measurements) -> bool:
-        return (
-            (self.mr_td is None or self.mr_td == m.mr_td)
-            and (self.compose_hash is None or self.compose_hash == m.compose_hash)
-            and (self.os_image_hash is None or self.os_image_hash == m.os_image_hash)
-        )
+        def field_ok(rule: str | None, measured: str) -> bool:
+            return rule is None or (measured != "" and rule.lower().removeprefix("0x") == measured)
+
+        return field_ok(self.mr_td, m.mr_td) and field_ok(self.compose_hash, m.compose_hash) and field_ok(self.os_image_hash, m.os_image_hash)
 
 
 @dataclass(frozen=True)
@@ -159,8 +171,16 @@ class MeasurementPolicy:
     pins: PinStore | Literal["off"] | None = None
     #: Pin new measurements instead of rejecting them. Set once, after reviewing a change.
     accept_new: bool = False
-    #: Final say: return False (or raise) to reject.
+    #: Final say: return False (or raise) to reject. Called only for enclaves the earlier
+    #: rules accepted; it can veto, never rescue.
     decide: Decide | None = None
+
+    def __post_init__(self) -> None:
+        if self.allow is not None:
+            rules = tuple(self.allow)
+            if not all(isinstance(rule, AllowRule) for rule in rules):
+                raise TeeError("unsupported_request", "allow is a sequence of AllowRule")
+            object.__setattr__(self, "allow", rules)
 
 
 @dataclass(frozen=True)
@@ -177,6 +197,46 @@ async def _maybe(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
+@dataclass(frozen=True)
+class Judgement:
+    """The verdicts for one attestation's passing enclaves, and the pin writes they imply.
+    Nothing is written until ``commit`` (the attestor commits only an accepted attestation)."""
+
+    verdicts: tuple[MeasurementVerdict, ...]
+    writes: Mapping[str, tuple[Pin, ...]]
+
+    async def commit(self, store: PinStore | None) -> None:
+        if store is None:
+            return
+        for key, pins in self.writes.items():
+            await _maybe(store.set(key, list(pins)))
+
+
+@dataclass
+class _LoopLocks:
+    by_path: dict[str, asyncio.Lock] = field(default_factory=dict)
+    by_store: weakref.WeakKeyDictionary[Any, asyncio.Lock] = field(default_factory=weakref.WeakKeyDictionary)
+    by_id: dict[int, tuple[Any, asyncio.Lock]] = field(default_factory=dict)
+
+
+_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _LoopLocks] = weakref.WeakKeyDictionary()
+
+
+def pin_lock(store: PinStore) -> asyncio.Lock:
+    """The lock that serialises read, judge and write on one pin store in this process (per
+    event loop). File stores share one lock per resolved path."""
+    locks = _LOCKS.setdefault(asyncio.get_running_loop(), _LoopLocks())
+    if isinstance(store, FilePins):
+        return locks.by_path.setdefault(str(store.path.resolve()), asyncio.Lock())
+    try:
+        return locks.by_store.setdefault(store, asyncio.Lock())
+    except TypeError:  # not weak-referenceable or not hashable: hold it by identity
+        held = locks.by_id.get(id(store))
+        if held is None or held[0] is not store:
+            held = locks.by_id[id(store)] = (store, asyncio.Lock())
+        return held[1]
+
+
 async def judge_measurements(
     policy: MeasurementPolicy,
     store: PinStore | None,
@@ -184,26 +244,27 @@ async def judge_measurements(
     model: str,
     enclaves: Sequence[tuple[Role, Measurements]],
     now: Callable[[], str] = _now,
-) -> list[MeasurementVerdict]:
+) -> Judgement:
     """Judge every passing enclave of one attestation. Enclaves of one model need not run
-    the same build, so the first check pins every build it sees. Pins are written only when
-    every judged enclave is acceptable."""
+    the same build, so the first check pins every build it sees. "First use" is decided per
+    pin key. Nothing is written here: call ``Judgement.commit`` once the whole attestation
+    is accepted (hold ``pin_lock(store)`` across both to serialise them)."""
     loaded: dict[str, list[Pin]] = {}
     first_use: set[str] = set()
     changed: set[str] = set()
     verdicts: list[MeasurementVerdict] = []
     for role, m in enclaves:
+        key = pin_key(provider, role, model)
         if policy.allow is not None and not any(rule.matches(m) for rule in policy.allow):
-            verdicts.append(MeasurementVerdict(False, f"measurements (compose {m.compose_hash[:16]}…) are not on the allowlist"))
+            verdicts.append(MeasurementVerdict(False, f"measurements (compose {m.compose_hash[:16] or 'unmeasured'}…) are not on the allowlist"))
             continue
         detail = "on the allowlist" if policy.allow is not None else "accepted"
         ok = True
         if store is not None:
-            key = pin_key(provider, role, model)
             if key not in loaded:
                 existing = await _maybe(store.get(key))
                 loaded[key] = list(existing) if existing is not None else []
-                if existing is None:
+                if not existing:
                     first_use.add(key)
             pins = loaded[key]
             if any(pin.matches(m) for pin in pins):
@@ -214,17 +275,15 @@ async def judge_measurements(
                 detail = "first use: measurements pinned" if key in first_use else "new measurements accepted and pinned"
             else:
                 ok = False
-                detail = f"the deployment changed since it was pinned (compose {m.compose_hash[:16]}…); review it, then accept"
+                detail = f"the deployment changed since it was pinned (compose {m.compose_hash[:16] or 'unmeasured'}…); review it, then accept"
         if ok and policy.decide is not None:
             try:
-                ok = bool(await _maybe(policy.decide(DecideInput(provider, model, role, m, len(first_use) > 0))))
+                ok = bool(await _maybe(policy.decide(DecideInput(provider, model, role, m, key in first_use))))
                 if not ok:
                     detail = "refused by the measurement callback"
             except Exception as error:
                 ok = False
                 detail = f"refused by the measurement callback: {error}"
         verdicts.append(MeasurementVerdict(ok, detail))
-    if store is not None and all(v.ok for v in verdicts):
-        for key in changed:
-            await _maybe(store.set(key, loaded[key]))
-    return verdicts
+    writes = {key: tuple(loaded[key]) for key in changed}
+    return Judgement(tuple(verdicts), writes)

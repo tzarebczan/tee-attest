@@ -64,7 +64,8 @@ class Provider(ABC):
     gateway_tls_host: str | None = None
     e2ee: E2eeWire | None = None
     #: True when the provider forwards request and response bytes unchanged, so the signed
-    #: hashes can equal the hashes of what we sent and received ("exact" by default).
+    #: hashes can equal the hashes of what we sent and received. Informational: the required
+    #: binding defaults to ``exact`` for every provider (spec §9).
     bytes_preserved: bool = False
 
     @abstractmethod
@@ -109,8 +110,8 @@ async def get_json(provider: str, url: str, headers: Mapping[str, str], http: ht
 
 
 def as_report(provider: str, value: Any) -> RawReport:
-    if not isinstance(value, dict) or not isinstance(value.get("intel_quote"), str) or not isinstance(value.get("signing_address"), str):
-        raise TeeError("evidence_malformed", f"{provider}: no enclave evidence in the response")
+    """One enclave's report as returned. Its fields are checked per enclave by ``verify_enclave``
+    (spec §3), so one malformed replica fails alone instead of aborting its siblings."""
     return value
 
 

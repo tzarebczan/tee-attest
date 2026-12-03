@@ -4,6 +4,10 @@ Two families, handled differently:
 
 - infrastructure (``retryable=True``): a network or verifier hiccup. Safe to try again.
 - rejections: the enclave or a reply failed a check. Never retried; nothing is sent.
+
+``network_error`` is the inference request itself failing (DNS, connect, TLS, a broken body).
+The original exception is kept as ``__cause__``. A TLS pin mismatch is reported as a
+``network_error`` whose message says ``TLS_PIN_MISMATCH``; it is not retryable.
 """
 
 from __future__ import annotations
@@ -22,16 +26,19 @@ ErrorCode = Literal[
     "reply_unsealed",
     "transport_stopped",
     "unsupported_request",
+    "network_error",
 ]
 
 
 class TeeError(Exception):
     """Every failure this library raises on purpose."""
 
-    def __init__(self, code: ErrorCode, message: str, *, retryable: bool = False) -> None:
+    def __init__(self, code: ErrorCode, message: str, *, retryable: bool = False, cause: BaseException | None = None) -> None:
         super().__init__(message)
         self.code: ErrorCode = code
         self.retryable = retryable
+        if cause is not None:
+            self.__cause__ = cause
 
     @property
     def message(self) -> str:
