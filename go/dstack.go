@@ -10,7 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+	"math/big"
 )
 
 // Event is one dstack event-log entry.
@@ -22,7 +22,10 @@ type Event struct {
 	EventPayload string `json:"event_payload"`
 }
 
-// DecodeEventLog accepts the log as a JSON array, or as a JSON string holding one.
+// DecodeEventLog accepts the log as a JSON array, or as a JSON string holding one (SPEC §5.9):
+// `null` is malformed; imr and event_type are JSON numbers with no fractional part,
+// 0 ≤ imr ≤ 3 and 0 ≤ event_type < 2^32; digest and event_payload are hex strings, an
+// optional 0x prefix ignored.
 func DecodeEventLog(raw json.RawMessage) ([]Event, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) > 0 && raw[0] == '"' {
@@ -30,31 +33,72 @@ func DecodeEventLog(raw json.RawMessage) ([]Event, error) {
 		if err := json.Unmarshal(raw, &text); err != nil {
 			return nil, err
 		}
-		raw = json.RawMessage(text)
+		raw = bytes.TrimSpace(json.RawMessage(text))
 	}
-	var items []map[string]json.RawMessage
+	if len(raw) == 0 || raw[0] != '[' {
+		return nil, errors.New("the event log is not a list")
+	}
+	var items []json.RawMessage
 	if err := json.Unmarshal(raw, &items); err != nil {
 		return nil, errors.New("the event log is not a list")
 	}
 	events := make([]Event, 0, len(items))
-	for _, item := range items {
+	for i, rawItem := range items {
+		var item map[string]json.RawMessage
+		if err := json.Unmarshal(rawItem, &item); err != nil || item == nil {
+			return nil, fmt.Errorf("event %d in the log is not an object", i)
+		}
+		imr, okIMR := jsonInteger(item["imr"], 0, 3)
+		typ, okType := jsonInteger(item["event_type"], 0, 1<<32-1)
 		var e Event
-		var imr, typ float64
-		ok := unmarshalStrict(item["imr"], &imr) && unmarshalStrict(item["event_type"], &typ) &&
-			unmarshalStrict(item["digest"], &e.Digest) && unmarshalStrict(item["event"], &e.Event) &&
-			unmarshalStrict(item["event_payload"], &e.EventPayload)
+		ok := okIMR && okType && unmarshalString(item["digest"], &e.Digest) && unmarshalString(item["event"], &e.Event) &&
+			unmarshalString(item["event_payload"], &e.EventPayload)
 		if !ok {
-			return nil, errors.New("an event in the log is malformed")
+			return nil, fmt.Errorf("event %d in the log is malformed", i)
+		}
+		if _, err := fromHex(e.Digest); err != nil {
+			return nil, fmt.Errorf("event %d digest is not hex", i)
+		}
+		if _, err := fromHex(e.EventPayload); err != nil {
+			return nil, fmt.Errorf("event %d payload is not hex", i)
 		}
 		e.IMR = int(imr)
-		e.EventType = uint32(int64(typ))
+		e.EventType = uint32(typ)
 		events = append(events, e)
 	}
 	return events, nil
 }
 
-func unmarshalStrict(raw json.RawMessage, into any) bool {
-	if len(raw) == 0 || string(raw) == "null" {
+// jsonInteger reads a JSON number with no fractional part (1.0 is integral; 1.5 is not)
+// within [lo, hi].
+func jsonInteger(raw json.RawMessage, lo, hi int64) (int64, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || !(raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') {
+		return 0, false
+	}
+	var n json.Number
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, false
+	}
+	return integerOf(n, lo, hi)
+}
+
+// integerOf accepts a json.Number whose value is an integer within [lo, hi].
+func integerOf(n json.Number, lo, hi int64) (int64, bool) {
+	if i, err := n.Int64(); err == nil {
+		return i, i >= lo && i <= hi
+	}
+	r, ok := new(big.Rat).SetString(string(n))
+	if !ok || !r.IsInt() || !r.Num().IsInt64() {
+		return 0, false
+	}
+	i := r.Num().Int64()
+	return i, i >= lo && i <= hi
+}
+
+func unmarshalString(raw json.RawMessage, into *string) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '"' {
 		return false
 	}
 	return json.Unmarshal(raw, into) == nil
@@ -81,7 +125,7 @@ func ReplayRTMR3(events []Event) (string, error) {
 		h.Write([]byte(":"))
 		h.Write(payload)
 		digest := h.Sum(nil)
-		if e.Digest != "" && strings.ToLower(e.Digest) != toHex(digest) {
+		if strip0x(e.Digest) != "" && strip0x(e.Digest) != toHex(digest) {
 			return "", fmt.Errorf("event log digest mismatch for RTMR3 event %q", e.Event)
 		}
 		next := sha512.Sum384(append(rtmr, digest...))

@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"net"
@@ -125,24 +126,58 @@ func ObserveTLSSPKI(ctx context.Context, host string) (string, error) {
 	return SPKISHA256(state.PeerCertificates[0].RawSubjectPublicKeyInfo), nil
 }
 
-// ErrTLSPinMismatch is returned by a pinned transport whose server presents another key.
+// ErrTLSPinMismatch is the cause of the network_error a pinned transport reports when the
+// server presents another key.
 var ErrTLSPinMismatch = errors.New("TLS_PIN_MISMATCH: the key is not the one bound in the gateway's attestation")
 
-// PinnedTransport returns an http.Transport whose TLS handshakes only complete when the
-// server's leaf SPKI SHA-256 equals spkiSHA256 (normal certificate verification still applies).
-func PinnedTransport(spkiSHA256 string) *http.Transport {
-	t := http.DefaultTransport.(*http.Transport).Clone()
-	want := strings.ToLower(spkiSHA256)
-	t.TLSClientConfig = &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			if len(cs.PeerCertificates) == 0 || SPKISHA256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo) != want {
-				return ErrTLSPinMismatch
-			}
-			return nil
-		},
-	}
-	// Pinned connections are not shared with HTTP/2 coalescing from other transports.
-	t.ForceAttemptHTTP2 = true
-	return t
+// PinnedTransport returns a RoundTripper whose TLS handshakes only complete when the server's
+// leaf SPKI SHA-256 equals spkiSHA256 (normal certificate verification still applies). It is
+// built from fixed settings: no proxy, no inherited dial hooks or global transport, HTTPS
+// only (a plain http:// request is refused before any connection). A RoundTripper never
+// follows redirects.
+func PinnedTransport(spkiSHA256 string) http.RoundTripper {
+	return pinnedTransportWithRoots(spkiSHA256, nil)
 }
+
+// pinnedTransportWithRoots is PinnedTransport verifying certificates against roots (nil: the
+// system's). Tests pass their own root.
+func pinnedTransportWithRoots(spkiSHA256 string, roots *x509.CertPool) http.RoundTripper {
+	want := strings.ToLower(spkiSHA256)
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	t := &http.Transport{
+		Proxy:       nil,
+		DialContext: dialer.DialContext,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    roots,
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) == 0 || SPKISHA256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo) != want {
+					return ErrTLSPinMismatch
+				}
+				return nil
+			},
+		},
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Minute,
+		ExpectContinueTimeout: time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          16,
+	}
+	return &pinnedTransport{inner: t}
+}
+
+type pinnedTransport struct{ inner *http.Transport }
+
+func (p *pinnedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil || req.URL.Scheme != "https" {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, newError(CodeUnsupportedRequest, "the TLS-pinned wire only speaks https, not %v", req.URL)
+	}
+	return p.inner.RoundTrip(req)
+}
+
+// CloseIdleConnections closes idle pinned connections.
+func (p *pinnedTransport) CloseIdleConnections() { p.inner.CloseIdleConnections() }

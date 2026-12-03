@@ -2,9 +2,12 @@ package teeattest
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
 type cryptoVectors struct {
@@ -102,8 +105,23 @@ func TestVectorE2EEMustFail(t *testing.T) {
 	}
 }
 
+// testKey is a raw secp256k1 key pair for tests that play the enclave.
+type testKey struct {
+	SecretKey    []byte
+	PublicKeyHex string
+}
+
+func newTestKey(t testing.TB) testKey {
+	t.Helper()
+	priv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return testKey{SecretKey: priv.Serialize(), PublicKeyHex: toHex(priv.PubKey().SerializeUncompressed())}
+}
+
 func TestE2EERoundTripAndTamper(t *testing.T) {
-	s := must(NewSession())
+	s := newTestKey(t)
 	sealed := must(Seal("secret prompt", s.PublicKeyHex, nil))
 	if !LooksEncrypted(sealed) {
 		t.Fatal("does not look sealed")
@@ -126,7 +144,7 @@ func TestE2EERoundTripAndTamper(t *testing.T) {
 }
 
 func TestSignRecover(t *testing.T) {
-	s := must(NewSession())
+	s := newTestKey(t)
 	sig := SignEIP191("hello", s.SecretKey)
 	got := must(RecoverEIP191Signer("hello", sig))
 	want := must(EthAddress(must(fromHex(s.PublicKeyHex))))
@@ -138,5 +156,50 @@ func TestSignRecover(t *testing.T) {
 	raw[64] -= 27
 	if got2 := must(RecoverEIP191Signer("hello", toHex(raw))); got2 != want {
 		t.Fatal("v=0/1 not accepted")
+	}
+}
+
+func TestEIP191RecoveryIDsAndHighS(t *testing.T) {
+	s := newTestKey(t)
+	want := must(EthAddress(must(fromHex(s.PublicKeyHex))))
+	sig := must(fromHex(SignEIP191("hello", s.SecretKey)))
+	for _, bad := range []byte{2, 3, 26, 29, 30, 35, 36, 255} {
+		raw := append([]byte{}, sig...)
+		raw[64] = bad
+		if _, err := RecoverEIP191Signer("hello", toHex(raw)); err == nil {
+			t.Errorf("v=%d accepted", bad)
+		}
+	}
+	// High s: s' = N - s with the parity flipped is the same signature, and is accepted.
+	var sc secp256k1.ModNScalar
+	sc.SetByteSlice(sig[32:64])
+	sc.Negate()
+	if !sc.IsOverHalfOrder() {
+		t.Fatal("test signature was not low-s")
+	}
+	high := append([]byte{}, sig...)
+	sc.PutBytesUnchecked(high[32:64])
+	high[64] = 27 + ((sig[64] - 27) ^ 1)
+	if got, err := RecoverEIP191Signer("hello", toHex(high)); err != nil || got != want {
+		t.Fatalf("high-s: %s %v", got, err)
+	}
+	// Without the parity flip it recovers someone else (or nothing), never the signer.
+	high[64] = sig[64]
+	if got, _ := RecoverEIP191Signer("hello", toHex(high)); got == want {
+		t.Fatal("high-s without parity flip recovered the signer")
+	}
+}
+
+func TestSessionDoesNotPrintItsSecret(t *testing.T) {
+	s := must(NewSession())
+	secretHex := toHex(s.secret)
+	for _, out := range []string{fmt.Sprintf("%v", s), fmt.Sprintf("%+v", *s), fmt.Sprintf("%#v", s), fmt.Sprintf("%x", *s), fmt.Sprint(s)} {
+		if strings.Contains(out, secretHex) || strings.Contains(out, "secret") || !strings.Contains(out, s.PublicKeyHex) {
+			t.Fatalf("session printed as %q", out)
+		}
+	}
+	p := Near(ProviderOptions{APIKey: "sk-very-secret"})
+	if out := fmt.Sprintf("%v %+v %#v", p, p, p); strings.Contains(out, "sk-very-secret") {
+		t.Fatalf("provider printed its key: %s", out)
 	}
 }

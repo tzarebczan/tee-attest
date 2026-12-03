@@ -22,6 +22,10 @@ const (
 	CodeReplyUnsealed        Code = "reply_unsealed"
 	CodeTransportStopped     Code = "transport_stopped"
 	CodeUnsupportedRequest   Code = "unsupported_request"
+	// CodeNetworkError: the inference request itself failed (DNS, connect, TLS, a broken body).
+	// The original error is the cause. A TLS pin mismatch is reported here, says
+	// TLS_PIN_MISMATCH, wraps ErrTLSPinMismatch, and is not retryable.
+	CodeNetworkError Code = "network_error"
 )
 
 // Error is every failure this package reports. Use errors.As to read Code.
@@ -72,4 +76,18 @@ func newRejection(provider, model string, failures []string, report string, code
 		Failures: failures,
 		Report:   report,
 	}
+}
+
+// networkError wraps a failure of the inference request itself. Errors that are already an
+// *Error (a refusal before any connection) keep their code.
+func networkError(cause error) error {
+	var te *Error
+	if errors.As(cause, &te) {
+		return cause
+	}
+	if errors.Is(cause, ErrTLSPinMismatch) {
+		return &Error{Code: CodeNetworkError, Retryable: false, Err: cause,
+			Message: "TLS_PIN_MISMATCH: the server's key is not the one the gateway attested"}
+	}
+	return &Error{Code: CodeNetworkError, Retryable: true, Err: cause, Message: "the inference request failed: " + cause.Error()}
 }

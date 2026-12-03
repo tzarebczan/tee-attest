@@ -42,7 +42,7 @@ func setup(t *testing.T, opts fakeOptions, aopts AttestorOptions) *harness {
 		aopts.Verifiers = stubVerifiers{}
 	}
 	aopts.OnReceipt = func(r Receipt) { h.mu.Lock(); h.receipts = append(h.receipts, r); h.mu.Unlock() }
-	h.attestor = NewAttestor(aopts)
+	h.attestor = must(NewAttestor(aopts))
 	return h
 }
 
@@ -150,7 +150,7 @@ func TestToolCallOverV3(t *testing.T) {
 }
 
 func TestV3SealsEveryField(t *testing.T) {
-	model := must(NewSession())
+	model := newTestKey(t)
 	payload := map[string]any{
 		"model": "m",
 		"messages": []any{
@@ -201,7 +201,7 @@ func TestV3SealsEveryField(t *testing.T) {
 }
 
 func TestDstackV1RefusesTools(t *testing.T) {
-	model := must(NewSession())
+	model := newTestKey(t)
 	tools := []any{map[string]any{"type": "function", "function": map[string]any{"name": "read"}}}
 	_, err := DstackV1.Seal(chatBody("x", map[string]any{"tools": tools}), model.PublicKeyHex)
 	wantCode(t, err, CodeUnsupportedRequest)
@@ -238,7 +238,7 @@ func TestAttestationCadence(t *testing.T) {
 	if n := h.server.calls.evidence.Load(); n != 2 {
 		t.Fatalf("per-call: %d attestations", n)
 	}
-	cachedClient := h.client(t, ClientOptions{TTL: time.Minute})
+	cachedClient := h.client(t, ClientOptions{TTL: Duration(time.Minute)})
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
 	for range 2 {
@@ -289,7 +289,7 @@ func TestPinsChangedAndAccepted(t *testing.T) {
 	}
 	changed := newFakeEnclave(t, `{"services":{"evil":{}}}`)
 	srv := newFakeServer(t, changed, fakeOptions{})
-	strict := NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{Pins: pins}})
+	strict := must(NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{Pins: pins}}))
 	_, err := strict.Attest(ctx, srv.provider, "m")
 	wantCode(t, err, CodeMeasurementsChanged)
 	var te *Error
@@ -304,7 +304,7 @@ func TestPinsChangedAndAccepted(t *testing.T) {
 	if srv.calls.chat.Load() != 0 {
 		t.Fatal("sent to a changed deployment")
 	}
-	accepting := NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{Pins: pins, AcceptNew: true}})
+	accepting := must(NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{Pins: pins, AcceptNew: true}}))
 	if _, err := accepting.Attest(ctx, srv.provider, "m"); err != nil {
 		t.Fatal(err)
 	}
@@ -330,7 +330,7 @@ func TestFilePins(t *testing.T) {
 		t.Fatalf("%v %v %v", list, ok, err)
 	}
 	other := newFakeServer(t, newFakeEnclave(t, `{"x":1}`), fakeOptions{})
-	_, err = NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{Pins: FilePins(path)}}).Attest(ctx, other.provider, "m")
+	_, err = must(NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{Pins: FilePins(path)}})).Attest(ctx, other.provider, "m")
 	wantCode(t, err, CodeMeasurementsChanged)
 	if err := writeFile(path, "{not json"); err != nil {
 		t.Fatal(err)
@@ -343,21 +343,21 @@ func TestFilePins(t *testing.T) {
 func TestAllowlistAndDecide(t *testing.T) {
 	ctx := context.Background()
 	h := setup(t, fakeOptions{}, AttestorOptions{})
-	ok := NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{DisablePins: true, Allow: []AllowRule{{MrTD: strings.Repeat("11", 48)}}}})
+	ok := must(NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{DisablePins: true, Allow: []AllowRule{{MrTD: strings.Repeat("11", 48)}}}}))
 	if _, err := ok.Attest(ctx, h.server.provider, "m"); err != nil {
 		t.Fatal(err)
 	}
-	no := NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{DisablePins: true, Allow: []AllowRule{{MrTD: strings.Repeat("22", 48)}}}})
+	no := must(NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{DisablePins: true, Allow: []AllowRule{{MrTD: strings.Repeat("22", 48)}}}}))
 	_, err := no.Attest(ctx, h.server.provider, "m")
 	if err == nil || !strings.Contains(err.Error(), "allowlist") {
 		t.Fatalf("allowlist: %v", err)
 	}
 	wantCode(t, err, CodeMeasurementsChanged)
 	var seen DecideInput
-	decide := NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{Decide: func(_ context.Context, in DecideInput) (bool, error) {
+	decide := must(NewAttestor(AttestorOptions{Verifiers: stubVerifiers{}, Measurements: MeasurementPolicy{Decide: func(_ context.Context, in DecideInput) (bool, error) {
 		seen = in
 		return false, nil
-	}}})
+	}}}))
 	_, err = decide.Attest(ctx, h.server.provider, "m")
 	if err == nil || !strings.Contains(err.Error(), "refused by the measurement callback") || !seen.FirstUse || seen.Role != RoleModel {
 		t.Fatalf("decide: %v %+v", err, seen)

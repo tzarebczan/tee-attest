@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"unicode/utf8"
 
@@ -63,7 +64,8 @@ func eip191Digest(text string) []byte {
 }
 
 // RecoverEIP191Signer recovers the signer address of an EIP-191 personal message.
-// signature is r‖s‖v hex (65 bytes), v 27/28 or 0/1.
+// signature is r‖s‖v hex (65 bytes) with v in {0, 1, 27, 28} only. A high-s signature is
+// accepted: it is normalised to low s with the recovery parity flipped.
 func RecoverEIP191Signer(text, signature string) (string, error) {
 	raw, err := fromHex(signature)
 	if err != nil {
@@ -72,16 +74,30 @@ func RecoverEIP191Signer(text, signature string) (string, error) {
 	if len(raw) != 65 {
 		return "", errors.New("signature is not 65 bytes")
 	}
-	v := raw[64]
-	if v >= 27 {
-		v -= 27
+	var v byte
+	switch raw[64] {
+	case 0, 1:
+		v = raw[64]
+	case 27, 28:
+		v = raw[64] - 27
+	default:
+		return "", fmt.Errorf("signature recovery id %d is not 0, 1, 27 or 28", raw[64])
 	}
-	if v > 1 {
-		return "", errors.New("signature recovery id out of range")
+	var r, sc secp256k1.ModNScalar
+	if overflow := r.SetByteSlice(raw[:32]); overflow || r.IsZero() {
+		return "", errors.New("signature r is out of range")
+	}
+	if overflow := sc.SetByteSlice(raw[32:64]); overflow || sc.IsZero() {
+		return "", errors.New("signature s is out of range")
+	}
+	if sc.IsOverHalfOrder() {
+		sc.Negate()
+		v ^= 1
 	}
 	compact := make([]byte, 65)
 	compact[0] = 27 + v
-	copy(compact[1:], raw[:64])
+	r.PutBytesUnchecked(compact[1:33])
+	sc.PutBytesUnchecked(compact[33:65])
 	pub, _, err := secpecdsa.RecoverCompact(compact, eip191Digest(text))
 	if err != nil {
 		return "", fmt.Errorf("signature does not recover: %w", err)
@@ -99,10 +115,11 @@ func SignEIP191(text string, secretKey []byte) string {
 	return toHex(out)
 }
 
-// Session is a fresh key pair for one request: replies are sealed to its public half.
+// Session is a fresh key pair for one request: replies are sealed to its public half. Its
+// secret half is unexported and never printed (fmt shows only the public key).
 type Session struct {
-	SecretKey    []byte
 	PublicKeyHex string // 04‖x‖y
+	secret       []byte
 }
 
 // NewSession makes a fresh E2EE key pair.
@@ -111,8 +128,22 @@ func NewSession() (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Session{SecretKey: priv.Serialize(), PublicKeyHex: toHex(priv.PubKey().SerializeUncompressed())}, nil
+	return &Session{secret: priv.Serialize(), PublicKeyHex: toHex(priv.PubKey().SerializeUncompressed())}, nil
 }
+
+// Open decrypts a message sealed to this session's key (see Open).
+func (s *Session) Open(payloadHex string, aad []byte) (string, error) {
+	return Open(payloadHex, s.secret, aad)
+}
+
+// String shows the public key only.
+func (s Session) String() string { return "Session{PublicKeyHex: " + s.PublicKeyHex + "}" }
+
+// GoString shows the public key only.
+func (s Session) GoString() string { return s.String() }
+
+// Format prints the public key only, whatever the verb.
+func (s Session) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, s.String()) }
 
 func deriveKey(secret []byte, peer []byte) ([]byte, error) {
 	pub, err := secp256k1.ParsePubKey(peer)

@@ -7,6 +7,7 @@ package teeattest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -30,6 +31,9 @@ func Near(opts ProviderOptions) Provider {
 	}
 	return &nearProvider{base: strings.TrimRight(base, "/"), headers: bearer(opts.APIKey)}
 }
+
+// Format prints the provider without its API key.
+func (p *nearProvider) Format(f fmt.State, _ rune) { redactedProvider(f, "near", p.base) }
 
 func (p *nearProvider) ID() string           { return "near" }
 func (p *nearProvider) BaseURL() string      { return p.base }
@@ -79,20 +83,20 @@ func (p *nearProvider) FetchEvidence(ctx context.Context, model, nonce string, c
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	ev := &Evidence{}
-	if gw := bound["gateway_attestation"]; !isNullRaw(gw) {
-		r, err := AsReport("near", gw)
-		if err != nil {
-			return nil, err
-		}
-		ev.Gateway = r
+	// NEAR always fronts its models with an attested gateway: a model-only answer is refused.
+	gw := bound["gateway_attestation"]
+	if isNullRaw(gw) {
+		return nil, newError(CodeEvidenceMalformed, "near: the response has no gateway_attestation")
+	}
+	gateway, err := AsReport("near", gw)
+	if err != nil {
+		return nil, err
 	}
 	var models []json.RawMessage
-	if m := plain["model_attestations"]; !isNullRaw(m) {
-		if err := json.Unmarshal(m, &models); err != nil {
-			return nil, newError(CodeEvidenceMalformed, "near: model_attestations is not a list")
-		}
+	if err := json.Unmarshal(plain["model_attestations"], &models); err != nil || len(models) == 0 {
+		return nil, newError(CodeEvidenceMalformed, "near: model_attestations is not a non-empty list")
 	}
+	ev := &Evidence{Gateway: gateway}
 	for _, m := range models {
 		r, err := AsReport("near", m)
 		if err != nil {

@@ -1,11 +1,11 @@
 package teeattest
 
-// NVIDIA Remote Attestation Service. Every returned token is checked here against
-// NVIDIA's published JWKS (ES384, fixed issuer), the overall result must be true, and
-// the token's nonce (when present) must be ours.
+// NVIDIA Remote Attestation Service (SPEC §4). The response must have NRAS's exact shape;
+// every returned token is checked against NVIDIA's published JWKS, fetched from NVIDIA's own
+// URL over TLS (ES384, the key named by the token's kid, fixed issuer, exp required); the
+// overall result must be true and its eat_nonce must be ours.
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -16,11 +16,13 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/sync/singleflight"
 )
 
 // NRASOptions configures the NRAS verifier.
@@ -34,11 +36,18 @@ type NRASOptions struct {
 
 // NRASVerifier verifies NVIDIA GPU evidence.
 type NRASVerifier struct {
-	opts   NRASOptions
-	client *http.Client
-	mu     sync.Mutex
-	keys   map[string]*ecdsa.PublicKey
-	keysAt time.Time
+	opts    NRASOptions
+	client  *http.Client
+	mu      sync.Mutex
+	keys    *jwks
+	keysAt  time.Time
+	fetches singleflight.Group
+}
+
+// jwks is a parsed key set: keys by kid, and the kids published more than once.
+type jwks struct {
+	byKid     map[string]*ecdsa.PublicKey
+	ambiguous map[string]bool
 }
 
 // NewNRASVerifier makes an NRAS verifier.
@@ -76,7 +85,7 @@ func (v *NRASVerifier) GPUEvidence(ctx context.Context, payload, nonce string) (
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, v.opts.URL, strings.NewReader(payload))
 	if err != nil {
-		return GPUVerdict{}, err
+		return GPUVerdict{}, nrasUnavailable(err, "NRAS request: %v", err)
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("accept", "application/json")
@@ -95,18 +104,28 @@ func (v *NRASVerifier) GPUEvidence(ctx context.Context, payload, nonce string) (
 	if resp.StatusCode != 200 {
 		return GPUVerdict{false, fmt.Sprintf("NRAS rejected the evidence (HTTP %d)", resp.StatusCode)}, nil
 	}
+	return v.judgeNRAS(ctx, body, nonce)
+}
+
+// judgeNRAS checks NRAS's answer: its exact shape, every token, the overall result and nonce.
+func (v *NRASVerifier) judgeNRAS(ctx context.Context, body []byte, nonce string) (GPUVerdict, error) {
 	tokens, err := nrasTokens(body)
 	if err != nil {
-		return GPUVerdict{false, "NRAS response was not understood"}, nil
+		return GPUVerdict{false, "NRAS response was not understood: " + err.Error()}, nil
+	}
+	keys, err := v.keySet(ctx)
+	if err != nil {
+		return GPUVerdict{}, err
 	}
 	var overall jwt.MapClaims
 	for i, token := range tokens {
-		claims, err := v.verifyToken(ctx, token)
+		claims, err := verifyNRASToken(token, keys)
 		if err != nil {
-			if CodeOf(err) == CodeVerifierUnavailable {
-				return GPUVerdict{}, err
+			which := "detached"
+			if i == 0 {
+				which = "overall"
 			}
-			return GPUVerdict{false, "an NRAS token's signature did not verify against NVIDIA's keys: " + err.Error()}, nil
+			return GPUVerdict{false, fmt.Sprintf("the %s NRAS token did not verify against NVIDIA's keys: %v", which, err)}, nil
 		}
 		if i == 0 {
 			overall = claims
@@ -115,95 +134,115 @@ func (v *NRASVerifier) GPUEvidence(ctx context.Context, payload, nonce string) (
 	if result, _ := overall["x-nvidia-overall-att-result"].(bool); !result {
 		return GPUVerdict{false, "NRAS overall result is not true"}, nil
 	}
-	tokenNonce, hasNonce := overall["eat_nonce"].(string)
-	if hasNonce && strings.ToLower(tokenNonce) != nonce {
+	tokenNonce, isString := overall["eat_nonce"].(string)
+	if !isString {
+		return GPUVerdict{false, "the NRAS token carries no eat_nonce string"}, nil
+	}
+	if strings.ToLower(tokenNonce) != nonce {
 		return GPUVerdict{false, "NRAS token nonce is not ours"}, nil
 	}
-	detail := fmt.Sprintf("NRAS overall result true; %d token(s) signed by NVIDIA", len(tokens))
-	if hasNonce {
-		detail += ", nonce bound"
-	}
-	return GPUVerdict{true, detail}, nil
+	return GPUVerdict{true, fmt.Sprintf("NRAS overall result true; %d token(s) signed by NVIDIA, nonce bound", len(tokens))}, nil
 }
 
-// nrasTokens reads [["JWT", overall], {"GPU-0": token, ...}] into [overall, detached...].
+// nrasTokens reads exactly [["JWT", overall], {"GPU-0": token, ...}] into [overall, detached...]:
+// a two-element array whose first element is ["JWT", <string>] and whose second is an object
+// of at least one entry, every value a string. Anything else is refused.
 func nrasTokens(body []byte) ([]string, error) {
 	var parsed []json.RawMessage
-	if err := json.Unmarshal(body, &parsed); err != nil || len(parsed) == 0 {
-		return nil, errors.New("not a list")
+	if err := json.Unmarshal(body, &parsed); err != nil || len(parsed) != 2 {
+		return nil, errors.New("not a two-element list")
 	}
-	var head []any
-	if err := json.Unmarshal(parsed[0], &head); err != nil || len(head) < 2 {
-		return nil, errors.New("no overall token")
+	var head []json.RawMessage
+	if err := json.Unmarshal(parsed[0], &head); err != nil || len(head) != 2 {
+		return nil, errors.New(`the first element is not ["JWT", token]`)
 	}
-	overall, ok := head[1].(string)
-	if !ok {
-		return nil, errors.New("no overall token")
+	var tag, overall string
+	if !unmarshalString(head[0], &tag) || tag != "JWT" || !unmarshalString(head[1], &overall) || overall == "" {
+		return nil, errors.New(`the first element is not ["JWT", token]`)
 	}
+	var detached map[string]json.RawMessage
+	if err := json.Unmarshal(parsed[1], &detached); err != nil || detached == nil {
+		return nil, errors.New("the detached tokens are not an object")
+	}
+	if len(detached) == 0 {
+		return nil, errors.New("there are no detached tokens")
+	}
+	names := make([]string, 0, len(detached))
+	for name := range detached {
+		names = append(names, name)
+	}
+	slices.Sort(names)
 	tokens := []string{overall}
-	if len(parsed) > 1 {
-		dec := json.NewDecoder(bytes.NewReader(parsed[1]))
-		var detached map[string]any
-		if err := dec.Decode(&detached); err == nil {
-			for _, t := range detached {
-				if s, ok := t.(string); ok {
-					tokens = append(tokens, s)
-				}
-			}
+	for _, name := range names {
+		var token string
+		if !unmarshalString(detached[name], &token) || token == "" {
+			return nil, fmt.Errorf("the detached entry %q is not a token string", name)
 		}
+		tokens = append(tokens, token)
 	}
 	return tokens, nil
 }
 
-func (v *NRASVerifier) verifyToken(ctx context.Context, token string) (jwt.MapClaims, error) {
+// verifyNRASToken checks one token: ES384, the key named by its kid (exactly one), NRAS's
+// issuer, a present and unexpired exp.
+func verifyNRASToken(token string, keys *jwks) (jwt.MapClaims, error) {
 	claims := jwt.MapClaims{}
-	var keyErr error
 	_, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) {
-		kid, _ := t.Header["kid"].(string)
-		key, err := v.key(ctx, kid)
-		if err != nil {
-			keyErr = err
+		kid, ok := t.Header["kid"].(string)
+		switch {
+		case !ok || kid == "":
+			return nil, errors.New("the token names no kid")
+		case keys.ambiguous[kid]:
+			return nil, fmt.Errorf("NVIDIA's key set publishes kid %q more than once", kid)
 		}
-		return key, err
+		key, found := keys.byKid[kid]
+		if !found {
+			return nil, fmt.Errorf("no NVIDIA key with kid %q", kid)
+		}
+		return key, nil
 	}, jwt.WithValidMethods([]string{"ES384"}), jwt.WithIssuer(NRASIssuer), jwt.WithLeeway(60*time.Second), jwt.WithExpirationRequired())
-	if keyErr != nil && CodeOf(keyErr) == CodeVerifierUnavailable {
-		return nil, keyErr
-	}
 	if err != nil {
 		return nil, err
 	}
 	return claims, nil
 }
 
-func (v *NRASVerifier) key(ctx context.Context, kid string) (*ecdsa.PublicKey, error) {
+// keySet returns NVIDIA's key set, fetched at most once per TTL; concurrent misses share one
+// fetch. A key set that cannot be fetched or parsed is verifier_unavailable.
+func (v *NRASVerifier) keySet(ctx context.Context) (*jwks, error) {
 	v.mu.Lock()
-	keys, fresh := v.keys, time.Since(v.keysAt) < v.opts.JWKSTTL
+	keys, fresh := v.keys, v.keys != nil && time.Since(v.keysAt) < v.opts.JWKSTTL
 	v.mu.Unlock()
-	if k, ok := keys[kid]; ok && fresh {
-		return k, nil
+	if fresh {
+		return keys, nil
 	}
-	keys, err := v.fetchJWKS(ctx)
-	if err != nil {
-		return nil, err
-	}
-	v.mu.Lock()
-	v.keys, v.keysAt = keys, time.Now()
-	v.mu.Unlock()
-	if k, ok := keys[kid]; ok {
-		return k, nil
-	}
-	if kid == "" && len(keys) == 1 {
-		for _, k := range keys {
-			return k, nil
+	ch := v.fetches.DoChan("jwks", func() (any, error) {
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+		defer cancel()
+		keys, err := v.fetchJWKS(fctx)
+		if err != nil {
+			return nil, err
 		}
+		v.mu.Lock()
+		v.keys, v.keysAt = keys, time.Now()
+		v.mu.Unlock()
+		return keys, nil
+	})
+	select {
+	case r := <-ch:
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		return r.Val.(*jwks), nil
+	case <-ctx.Done():
+		return nil, nrasUnavailable(ctx.Err(), "NVIDIA JWKS unavailable: %v", ctx.Err())
 	}
-	return nil, fmt.Errorf("no NVIDIA key with kid %q", kid)
 }
 
-func (v *NRASVerifier) fetchJWKS(ctx context.Context) (map[string]*ecdsa.PublicKey, error) {
+func (v *NRASVerifier) fetchJWKS(ctx context.Context) (*jwks, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.opts.JWKSURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, nrasUnavailable(err, "NVIDIA JWKS request: %v", err)
 	}
 	resp, err := v.client.Do(req)
 	if err != nil {
@@ -211,14 +250,30 @@ func (v *NRASVerifier) fetchJWKS(ctx context.Context) (map[string]*ecdsa.PublicK
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil || resp.StatusCode != 200 {
-		return nil, nrasUnavailable(err, "NVIDIA JWKS unavailable: HTTP %d", resp.StatusCode)
+	if err != nil {
+		return nil, nrasUnavailable(err, "NVIDIA JWKS unavailable: %v", err)
 	}
-	return ParseJWKS(body)
+	if resp.StatusCode != 200 {
+		return nil, nrasUnavailable(nil, "NVIDIA JWKS unavailable: HTTP %d", resp.StatusCode)
+	}
+	keys, err := parseJWKS(body)
+	if err != nil {
+		return nil, nrasUnavailable(err, "NVIDIA JWKS unusable: %v", err)
+	}
+	return keys, nil
 }
 
-// ParseJWKS reads the EC P-384 keys of a JWK set, by kid.
+// ParseJWKS reads the EC P-384 keys of a JWK set, by kid. A kid published more than once is
+// left out (a token naming it cannot be verified).
 func ParseJWKS(body []byte) (map[string]*ecdsa.PublicKey, error) {
+	set, err := parseJWKS(body)
+	if err != nil {
+		return nil, err
+	}
+	return set.byKid, nil
+}
+
+func parseJWKS(body []byte) (*jwks, error) {
 	var set struct {
 		Keys []struct {
 			Kty, Crv, Kid, X, Y string
@@ -227,8 +282,10 @@ func ParseJWKS(body []byte) (map[string]*ecdsa.PublicKey, error) {
 	if err := json.Unmarshal(body, &set); err != nil {
 		return nil, fmt.Errorf("JWKS is not JSON: %w", err)
 	}
-	keys := map[string]*ecdsa.PublicKey{}
+	out := &jwks{byKid: map[string]*ecdsa.PublicKey{}, ambiguous: map[string]bool{}}
+	seen := map[string]int{}
 	for _, k := range set.Keys {
+		seen[k.Kid]++
 		if k.Kty != "EC" || k.Crv != "P-384" {
 			continue
 		}
@@ -241,10 +298,16 @@ func ParseJWKS(body []byte) (map[string]*ecdsa.PublicKey, error) {
 		if !pub.Curve.IsOnCurve(pub.X, pub.Y) { //nolint:staticcheck // validating a JWK point
 			continue
 		}
-		keys[k.Kid] = pub
+		out.byKid[k.Kid] = pub
 	}
-	if len(keys) == 0 {
+	for kid, n := range seen {
+		if n > 1 {
+			out.ambiguous[kid] = true
+			delete(out.byKid, kid)
+		}
+	}
+	if len(out.byKid) == 0 && len(out.ambiguous) == 0 {
 		return nil, errors.New("JWKS holds no P-384 keys")
 	}
-	return keys, nil
+	return out, nil
 }

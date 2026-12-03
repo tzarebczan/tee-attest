@@ -6,6 +6,7 @@ package teeattest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -27,6 +28,9 @@ func Venice(opts ProviderOptions) Provider {
 	}
 	return &veniceProvider{base: strings.TrimRight(base, "/"), headers: bearer(opts.APIKey)}
 }
+
+// Format prints the provider without its API key.
+func (p *veniceProvider) Format(f fmt.State, _ rune) { redactedProvider(f, "venice", p.base) }
 
 func (p *veniceProvider) ID() string                            { return "venice" }
 func (p *veniceProvider) BaseURL() string                       { return p.base }

@@ -86,7 +86,7 @@ var retryableStatus = map[int]bool{408: true, 425: true, 429: true, 500: true, 5
 func GetJSON(ctx context.Context, provider, url string, headers http.Header, client *http.Client, into any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return wrapError(CodeEvidenceUnavailable, false, err, "%s: bad evidence URL: %v", provider, err)
 	}
 	for k, v := range headers {
 		req.Header[k] = v
@@ -111,11 +111,18 @@ func GetJSON(ctx context.Context, provider, url string, headers http.Header, cli
 	return nil
 }
 
-// AsReport decodes one enclave report, requiring intel_quote and signing_address.
+// AsReport decodes one enclave report. Only the outer shape is checked here (an object); a
+// report with missing or wrong-typed fields fails its own checks (SPEC §3) without aborting
+// its siblings.
 func AsReport(provider string, raw json.RawMessage) (*RawReport, error) {
 	var r RawReport
-	if err := json.Unmarshal(raw, &r); err != nil || r.IntelQuote == "" || r.SigningAddress == "" {
-		return nil, newError(CodeEvidenceMalformed, "%s: no enclave evidence in the response", provider)
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, newError(CodeEvidenceMalformed, "%s: an enclave report is not an object", provider)
 	}
 	return &r, nil
+}
+
+// redactedProvider prints a provider without its headers (they carry the API key).
+func redactedProvider(f fmt.State, id, base string) {
+	_, _ = fmt.Fprintf(f, "%s provider (%s)", id, base)
 }

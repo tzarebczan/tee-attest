@@ -98,10 +98,14 @@ func main() {
 	if os.Getenv("NEAR_API_KEY") == "" {
 		fmt.Println("NEAR_API_KEY is not set")
 	}
-	attestor := teeattest.NewAttestor(teeattest.AttestorOptions{
+	attestor, err := teeattest.NewAttestor(teeattest.AttestorOptions{
 		Verifiers: teeattest.DefaultVerifiers(teeattest.VerifierOptions{}),
 		OnReceipt: func(r teeattest.Receipt) { mu.Lock(); receipts = append(receipts, r); mu.Unlock() },
 	})
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(2)
+	}
 	near := teeattest.Near(teeattest.ProviderOptions{APIKey: os.Getenv("NEAR_API_KEY")})
 	venice := teeattest.Venice(teeattest.ProviderOptions{APIKey: os.Getenv("VENICE_API_KEY")})
 	attestations := func() int {
@@ -172,8 +176,8 @@ func main() {
 		if fn["name"] != "get_weather" {
 			return "", fmt.Errorf("tool call %s", short(fn, 200))
 		}
-		if c.Last().Binding != teeattest.BindingExact {
-			return "", fmt.Errorf("binding %s: %s", c.Last().Binding, c.Last().Detail)
+		if c.Last() == nil || c.Last().Binding != teeattest.BindingExact {
+			return "", fmt.Errorf("binding %v", c.Last())
 		}
 		return fmt.Sprintf("tool call %s(%s); binding exact", fn["name"], fn["arguments"]), nil
 	})
@@ -199,8 +203,8 @@ func main() {
 		if attestations() != before+1 {
 			return "", errors.New("did not attest for this call")
 		}
-		if c.Last().Binding != teeattest.BindingExact {
-			return "", fmt.Errorf("binding %s", c.Last().Binding)
+		if c.Last() == nil || c.Last().Binding != teeattest.BindingExact {
+			return "", fmt.Errorf("binding %v", c.Last())
 		}
 		return fmt.Sprintf("streamed %d opened bytes; fresh attestation + exact signature", len(text)), nil
 	})
@@ -216,7 +220,11 @@ func main() {
 		}
 		stats := c.Settle()
 		if stats.Exact != 1 {
-			return "", fmt.Errorf("stats %+v: %s", stats, c.Last().Detail)
+			detail := ""
+			if l := c.Last(); l != nil {
+				detail = l.Detail
+			}
+			return "", fmt.Errorf("stats %+v: %s", stats, detail)
 		}
 		return fmt.Sprintf("reply %s; pinned SPKI %s…; stats %+v", short(message(out)["content"], 40), c.Attestation().Gateway.TLSSPKISHA256[:16], stats), nil
 	})
@@ -231,10 +239,11 @@ func main() {
 		if err == nil {
 			return "", errors.New("connected despite a wrong pin")
 		}
-		if !errors.Is(err, teeattest.ErrTLSPinMismatch) {
-			return "", fmt.Errorf("refused, but not by the pin: %v", err)
+		var te *teeattest.Error
+		if !errors.As(err, &te) || te.Code != teeattest.CodeNetworkError || te.Retryable || !strings.Contains(te.Message, "TLS_PIN_MISMATCH") || !errors.Is(err, teeattest.ErrTLSPinMismatch) {
+			return "", fmt.Errorf("refused, but not as a non-retryable network_error TLS_PIN_MISMATCH: %v", err)
 		}
-		return "refused: " + teeattest.ErrTLSPinMismatch.Error()[:16], nil
+		return fmt.Sprintf("refused: %s (retryable %v)", te.Code, te.Retryable), nil
 	})
 
 	step("venice: attest model enclave", func(ctx context.Context) (string, error) {
@@ -245,7 +254,7 @@ func main() {
 		return fmt.Sprintf("%d enclave trusted, signer %s, tcb %s", len(a.Trusted), a.Trusted[0].SigningAddress, a.Trusted[0].TCBStatus), nil
 	})
 
-	step("venice e2ee (dstack-v1): sealed chat, signature checked", func(ctx context.Context) (string, error) {
+	step("venice e2ee (dstack-v1): sealed text chat, exact signature required", func(ctx context.Context) (string, error) {
 		c, err := teeattest.NewClient(teeattest.ClientOptions{Attestor: attestor, Provider: venice})
 		if err != nil {
 			return "", err
@@ -257,6 +266,9 @@ func main() {
 		}
 		if err != nil {
 			return "", err
+		}
+		if c.Last() == nil || c.Last().Binding != teeattest.BindingExact {
+			return "", fmt.Errorf("binding %v (exact is required by default)", c.Last())
 		}
 		return fmt.Sprintf("reply %s; binding %s: %s", short(message(out)["content"], 40), c.Last().Binding, c.Last().Detail), nil
 	})

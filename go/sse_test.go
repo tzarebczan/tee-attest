@@ -9,11 +9,23 @@ func writeFile(path, text string) error { return os.WriteFile(path, []byte(text)
 
 func TestReadReply(t *testing.T) {
 	events, id, err := ReadReply("data: {\"id\":\"a\",\"choices\":[]}\r\n\r\n: comment\n\ndata: {\"id\":\"a\"}\n\ndata: [DONE]\n\n")
-	if err != nil || id != "a" || len(events) != 3 || !events[2].Done {
-		t.Fatalf("%v %q %v", events, id, err)
+	if err != nil || id.ID != "a" || id.Problem != "" || len(events) != 3 || !events[2].Done {
+		t.Fatalf("%v %+v %v", events, id, err)
+	}
+	// Empty or mixed ids leave no usable id (binding none), they are not a parse failure.
+	for _, text := range []string{
+		"data: {\"id\":\"a\"}\n\ndata: {\"id\":\"b\"}\n\n",
+		"data: {\"id\":\"a\"}\n\ndata: {\"id\":\"\"}\n\n",
+		"data: {\"id\":\"\"}\n\ndata: {\"id\":\"a\"}\n\n",
+		"data: {\"id\":7}\n\n",
+		"data: {\"choices\":[]}\n\n",
+	} {
+		_, id, err := ReadReply(text)
+		if err != nil || id.ID != "" || id.Problem == "" {
+			t.Errorf("%q: %+v %v", text, id, err)
+		}
 	}
 	for _, bad := range []string{
-		"data: {\"id\":\"a\"}\n\ndata: {\"id\":\"b\"}\n\n",
 		"data: not json\n\n",
 		"data: [DONE]\n\ndata: {}\n\n",
 	} {
@@ -35,7 +47,7 @@ data: [DONE]
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := AggregateSSE(events)
+	out := must(AggregateSSE(events))
 	choice := out["choices"].([]any)[0].(map[string]any)
 	msg := choice["message"].(map[string]any)
 	fn := msg["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)
@@ -50,21 +62,5 @@ func TestAsksForTool(t *testing.T) {
 	}
 	if !AsksForTool(map[string]any{"a": []any{map[string]any{"function_call": map[string]any{}}}}) {
 		t.Fatal("function_call missed")
-	}
-}
-
-func TestConvergeTCB(t *testing.T) {
-	cases := [][3]string{
-		{"UpToDate", "UpToDate", "UpToDate"},
-		{"UpToDate", "OutOfDate", "OutOfDate"},
-		{"ConfigurationNeeded", "OutOfDate", "OutOfDateConfigurationNeeded"},
-		{"SWHardeningNeeded", "UpToDate", "SWHardeningNeeded"},
-		{"UpToDate", "Revoked", "Revoked"},
-		{"", "UpToDate", "Unrecognized"},
-	}
-	for _, c := range cases {
-		if got := convergeTCBStatus(c[0], c[1]); got != c[2] {
-			t.Errorf("%s+%s = %s, want %s", c[0], c[1], got, c[2])
-		}
 	}
 }

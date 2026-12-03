@@ -6,9 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 )
+
+func sorted(s []string) []string { s = slices.Clone(s); slices.Sort(s); return s }
 
 func needNetwork(t *testing.T) {
 	if os.Getenv("TEE_ATTEST_NETWORK") != "1" {
@@ -32,7 +36,7 @@ func TestNetworkDCAPOnRecordedQuotes(t *testing.T) {
 				t.Fatalf("%s %s: %v", file, c.Role, err)
 			}
 			q := c.QuoteFacts
-			if facts.TCBStatus != q.TCBStatus || facts.DebugEnabled != q.DebugEnabled || toHex(facts.ReportData) != q.ReportData ||
+			if facts.TCBStatus != q.TCBStatus || !slices.Equal(sorted(facts.AdvisoryIDs), sorted(q.AdvisoryIDs)) || facts.DebugEnabled != q.DebugEnabled || toHex(facts.ReportData) != q.ReportData ||
 				toHex(facts.MrTD) != q.MrTD || toHex(facts.MrConfigID) != q.MrConfigID || toHex(facts.RtMr3) != q.RtMr3 {
 				t.Errorf("%s %s: facts differ: %+v", file, c.Role, facts)
 			}
@@ -58,11 +62,35 @@ func TestNetworkDCAPOnRecordedQuotes(t *testing.T) {
 	}
 }
 
+func TestNetworkDCAPConcurrentColdMisses(t *testing.T) {
+	needNetwork(t)
+	var vec liveVector
+	loadVector(t, "live-near.json", &vec)
+	var r RawReport
+	_ = json.Unmarshal(vec.Cases[0].Report, &r)
+	v := NewDCAPVerifier(DCAPOptions{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Go(func() {
+			_, err := v.TDXQuote(context.Background(), r.IntelQuote)
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestNetworkNVIDIAJWKS(t *testing.T) {
 	needNetwork(t)
 	v := NewNRASVerifier(NRASOptions{})
 	keys, err := v.fetchJWKS(context.Background())
-	if err != nil || len(keys) == 0 {
+	if err != nil || len(keys.byKid) == 0 {
 		t.Fatalf("%v", err)
 	}
 }

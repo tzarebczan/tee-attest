@@ -142,6 +142,13 @@ type fakeOptions struct {
 	plaintextReply bool // reply text unsealed
 	toolCall       bool // reply asks for a tool (sealed tool call, v3)
 	relayToolCall  bool // v1: the relay writes a tool call outside the sealed text
+	invalidUTF8    bool // the reply carries bytes that are not UTF-8
+	gzipHeader     bool // the reply says Content-Encoding: gzip
+	dropConnection bool // the chat endpoint hangs up without answering
+	mixedIDs       bool // the reply's events name different ids
+	// beforeEvidence / beforeSignature run before those endpoints answer (n counts from 1).
+	beforeEvidence  func(n int32)
+	beforeSignature func()
 }
 
 type fakeCalls struct {
@@ -206,11 +213,17 @@ func newFakeServer(t testing.TB, enclave *fakeEnclave, opts fakeOptions) *fakeSe
 	var chatN atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/attestation", func(w http.ResponseWriter, r *http.Request) {
-		calls.evidence.Add(1)
+		n := calls.evidence.Add(1)
+		if opts.beforeEvidence != nil {
+			opts.beforeEvidence(n)
+		}
 		_ = json.NewEncoder(w).Encode(enclave.report(r.URL.Query().Get("nonce"), tweak{}))
 	})
 	mux.HandleFunc("GET /v1/signature/{id}", func(w http.ResponseWriter, r *http.Request) {
 		calls.signature.Add(1)
+		if opts.beforeSignature != nil {
+			opts.beforeSignature()
+		}
 		s, ok := signatures.Load(r.PathValue("id"))
 		if !ok {
 			http.Error(w, "not yet", http.StatusNotFound)
@@ -220,6 +233,13 @@ func newFakeServer(t testing.TB, enclave *fakeEnclave, opts fakeOptions) *fakeSe
 	})
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		calls.chat.Add(1)
+		if opts.dropConnection {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				conn.Close()
+			}
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		calls.mu.Lock()
 		calls.lastBody = string(body)
@@ -271,10 +291,17 @@ func newFakeServer(t testing.TB, enclave *fakeEnclave, opts fakeOptions) *fakeSe
 			}
 			chunks = append(chunks, map[string]any{"id": id, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"role": "assistant", "content": word("you said: " + tail)}}}})
 		}
-		chunks = append(chunks, map[string]any{"id": id, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}}})
+		lastID := id
+		if opts.mixedIDs {
+			lastID = id + "-other"
+		}
+		chunks = append(chunks, map[string]any{"id": lastID, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}}})
 		var sse strings.Builder
 		for _, c := range chunks {
 			sse.WriteString("data: " + string(must(json.Marshal(c))) + "\n\n")
+		}
+		if opts.invalidUTF8 {
+			sse.WriteString("data: {\"id\":\"" + id + "\",\"x\":\"\xff\"}\n\n")
 		}
 		sse.WriteString("data: [DONE]\n\n")
 		text := fmt.Sprintf("%s:%s:%s", request.Model, SHA256Hex(body), SHA256Hex([]byte(sse.String())))
@@ -288,9 +315,40 @@ func newFakeServer(t testing.TB, enclave *fakeEnclave, opts fakeOptions) *fakeSe
 			sent = strings.Replace(sent, "[DONE]", "[DONE]\n\n", 1)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		if opts.gzipHeader {
+			w.Header().Set("Content-Encoding", "gzip")
+		}
 		_, _ = io.WriteString(w, sent)
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return &fakeServer{Server: srv, provider: &fakeProvider{base: srv.URL + "/v1", codec: opts.codec}, calls: calls}
+}
+
+// staticProvider is the fake provider with evidence made in the test, not fetched.
+type staticProvider struct {
+	*fakeProvider
+	evidence func(nonce string) *Evidence
+}
+
+func (p *staticProvider) FetchEvidence(_ context.Context, _, nonce string, _ *http.Client) (*Evidence, error) {
+	return p.evidence(nonce), nil
+}
+
+// decodeReport round-trips a report through JSON, as a provider adapter would read it.
+func decodeReport(t testing.TB, r *RawReport) *RawReport {
+	t.Helper()
+	return must(AsReport("test", must(json.Marshal(r))))
+}
+
+// gatewayReport is a gateway report whose quote binds sha256(address ‖ spki).
+func (f *fakeEnclave) gatewayReport(nonce, spki string) *RawReport {
+	r := f.report(nonce, tweak{})
+	var facts fakeFacts
+	_ = json.Unmarshal(must(fromHex(r.IntelQuote)), &facts)
+	facts.ReportData = SHA256Hex(append(must(fromHex(strip0x(f.address))), must(fromHex(spki))...)) + nonce
+	r.IntelQuote = toHex(must(json.Marshal(facts)))
+	r.TLSCertFingerprint = spki
+	r.NvidiaPayload = nil
+	return r
 }

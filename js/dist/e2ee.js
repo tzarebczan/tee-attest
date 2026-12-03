@@ -81,7 +81,7 @@ export function checkDstackV1Request(payload, toolShim) {
 }
 const V3_TOP = new Set(["tools", "tool_choice", "parallel_tool_calls", "function_call"]);
 const V3_ROLES = new Set(["system", "developer", "user", "assistant", "tool", "function"]);
-const V3_KEYS = new Set(["role", "content", "name", "refusal", "reasoning_content", "reasoning", "reasoning_details", "audio", "tool_calls", "tool_call_id", "function_call"]);
+const V3_KEYS = new Set(["role", "content", "name", "refusal", "reasoning_content", "reasoning", "audio", "tool_calls", "tool_call_id", "function_call"]);
 const V3_FUNCTION = new Set(["name", "description", "parameters", "strict"]);
 /** nearai-v3 request shape: every content-bearing field is one the codec seals. */
 export function checkNearaiV3Request(payload) {

@@ -13,15 +13,16 @@ package teeattest
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // SignatureMode says when reply signatures are checked.
@@ -33,31 +34,47 @@ const (
 	SignaturesOff        SignatureMode = "off"
 )
 
-// ClientOptions configures an attested client (SPEC §10).
+// ClientOptions configures an attested client (SPEC §10). Every option is validated by
+// NewClient; a value outside the documented set is unsupported_request.
 type ClientOptions struct {
 	Attestor *Attestor
 	Provider Provider
 	// Wire defaults to e2ee when the provider offers it, else tls-pinned-gateway.
 	Wire Wire
 	// PerCall attests before every request with a fresh nonce. Otherwise a passing attestation
-	// younger than TTL (default 10 minutes) is reused.
+	// younger than TTL is reused.
 	PerCall bool
-	TTL     time.Duration
-	// Signatures defaults to await.
+	// TTL: nil (omitted) means 10 minutes; a pointer to 0 means a finished attestation is
+	// never reused (concurrent requests may still share one in flight). See Duration.
+	TTL *time.Duration
+	// Signatures: await (default), background or off.
 	Signatures SignatureMode
-	// Require is the weakest binding accepted. Default exact where the provider preserves
-	// bytes (NEAR), else signer (Venice).
+	// Require is the weakest binding accepted: exact (the default, for every provider) or
+	// signer. signer only says an attested key signed something; never act on tool calls with it.
 	Require Binding
 	// OnUnverified (background mode): "stop" latches the client shut on a failed check
 	// (default), "warn" only records it.
 	OnUnverified string
-	// Base carries inference and signature requests. Default http.DefaultTransport.
+	// ReadDeadline (background mode): a reply not read to its end within this long, from
+	// dispatch, ends its check with binding none ("incomplete"). Default 120 s.
+	ReadDeadline time.Duration
+	// Base carries e2ee inference and signature requests. Default http.DefaultTransport.
+	// It is used as a RoundTripper: redirects are never followed.
 	Base http.RoundTripper
 	// PinnedTransport makes the transport for tls-pinned-gateway. Default PinnedTransport.
 	PinnedTransport func(spkiSHA256 string) http.RoundTripper
 	// SignatureWaits are the waits between signature polls.
 	SignatureWaits []time.Duration
 }
+
+// Duration returns a pointer to d, for ClientOptions.TTL.
+func Duration(d time.Duration) *time.Duration { return &d }
+
+// DefaultTTL is how long a passing attestation is reused when TTL is omitted.
+const DefaultTTL = 10 * time.Minute
+
+// DefaultReadDeadline bounds a background check's wait for the end of a reply.
+const DefaultReadDeadline = 120 * time.Second
 
 // ReplyProof is what one reply's signature check found.
 type ReplyProof struct {
@@ -87,12 +104,15 @@ func (e *HTTPError) Error() string {
 
 // Client is an attested http.RoundTripper.
 type Client struct {
-	opts    ClientOptions
-	wire    Wire
-	require Binding
-	ttl     time.Duration
-	base    http.RoundTripper
-	waits   []time.Duration
+	opts     ClientOptions
+	wire     Wire
+	require  Binding
+	ttl      time.Duration
+	base     http.RoundTripper
+	waits    []time.Duration
+	deadline time.Duration
+	basePath string
+	baseURL  *url.URL
 
 	mu      sync.Mutex
 	stats   Stats
@@ -100,16 +120,21 @@ type Client struct {
 	current *Attestation
 	stopped string
 	pinned  map[string]http.RoundTripper
-	pending sync.WaitGroup
+	pending int
+	settled *sync.Cond
 }
 
 // DefaultSignatureWaits are the waits between signature polls.
 var DefaultSignatureWaits = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 3 * time.Second, 5 * time.Second, 8 * time.Second, 13 * time.Second}
 
-// NewClient makes an attested client.
+func unsupported(format string, args ...any) error {
+	return newError(CodeUnsupportedRequest, format, args...)
+}
+
+// NewClient makes an attested client, validating every option.
 func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.Attestor == nil || opts.Provider == nil {
-		return nil, errors.New("teeattest: ClientOptions needs Attestor and Provider")
+		return nil, unsupported("ClientOptions needs Attestor and Provider")
 	}
 	p := opts.Provider
 	wire := opts.Wire
@@ -121,25 +146,60 @@ func NewClient(opts ClientOptions) (*Client, error) {
 			}
 		}
 	}
-	offered := false
-	for _, w := range p.Wires() {
-		offered = offered || w == wire
+	if wire != WireE2EE && wire != WireTLSPinnedGateway {
+		return nil, unsupported("wire %q is not e2ee or tls-pinned-gateway", wire)
 	}
-	if !offered {
-		return nil, newError(CodeUnsupportedRequest, "%s does not offer the %s wire", p.ID(), wire)
+	if !slices.Contains(p.Wires(), wire) {
+		return nil, unsupported("%s does not offer the %s wire", p.ID(), wire)
 	}
 	if wire == WireE2EE && p.E2EE() == nil {
-		return nil, newError(CodeUnsupportedRequest, "%s has no e2ee adapter", p.ID())
+		return nil, unsupported("%s has no e2ee adapter", p.ID())
 	}
-	c := &Client{opts: opts, wire: wire, require: opts.Require, ttl: opts.TTL, base: opts.Base, waits: opts.SignatureWaits, pinned: map[string]http.RoundTripper{}}
-	if c.require == "" {
-		c.require = BindingSigner
-		if p.BytesPreserved() {
-			c.require = BindingExact
+	base, err := url.Parse(p.BaseURL())
+	if err != nil || base.Host == "" || (base.Scheme != "https" && base.Scheme != "http") {
+		return nil, unsupported("the provider base URL %q is not an http(s) URL", p.BaseURL())
+	}
+	if wire == WireTLSPinnedGateway && base.Scheme != "https" {
+		return nil, unsupported("tls-pinned-gateway needs an https provider base URL, not %s", base.Scheme)
+	}
+	c := &Client{opts: opts, wire: wire, require: opts.Require, ttl: DefaultTTL, base: opts.Base, waits: opts.SignatureWaits,
+		deadline: opts.ReadDeadline, basePath: strings.TrimRight(base.Path, "/"), baseURL: base, pinned: map[string]http.RoundTripper{}}
+	c.settled = sync.NewCond(&c.mu)
+	switch c.require {
+	case "":
+		c.require = BindingExact
+	case BindingExact, BindingSigner:
+	default:
+		return nil, unsupported("require %q is not exact or signer", opts.Require)
+	}
+	switch c.opts.Signatures {
+	case "":
+		c.opts.Signatures = SignaturesAwait
+	case SignaturesAwait, SignaturesBackground, SignaturesOff:
+	default:
+		return nil, unsupported("signatures %q is not await, background or off", opts.Signatures)
+	}
+	switch c.opts.OnUnverified {
+	case "":
+		c.opts.OnUnverified = "stop"
+	case "stop", "warn":
+	default:
+		return nil, unsupported("on_unverified %q is not stop or warn", opts.OnUnverified)
+	}
+	if opts.TTL != nil {
+		if *opts.TTL < 0 {
+			return nil, unsupported("TTL %v is negative", *opts.TTL)
 		}
+		c.ttl = *opts.TTL
 	}
-	if c.ttl == 0 {
-		c.ttl = 10 * time.Minute
+	if opts.PerCall && opts.TTL != nil {
+		return nil, unsupported("PerCall and TTL are exclusive")
+	}
+	if c.deadline < 0 {
+		return nil, unsupported("ReadDeadline %v is negative", c.deadline)
+	}
+	if c.deadline == 0 {
+		c.deadline = DefaultReadDeadline
 	}
 	if c.base == nil {
 		c.base = http.DefaultTransport
@@ -147,42 +207,87 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if c.waits == nil {
 		c.waits = DefaultSignatureWaits
 	}
-	if c.opts.Signatures == "" {
-		c.opts.Signatures = SignaturesAwait
-	}
-	if c.opts.OnUnverified == "" {
-		c.opts.OnUnverified = "stop"
-	}
 	if c.opts.PinnedTransport == nil {
-		c.opts.PinnedTransport = func(spki string) http.RoundTripper { return PinnedTransport(spki) }
+		c.opts.PinnedTransport = PinnedTransport
 	}
 	return c, nil
 }
 
-// HTTPClient returns an *http.Client using this RoundTripper (e.g. for an OpenAI SDK).
-func (c *Client) HTTPClient() *http.Client { return &http.Client{Transport: c} }
+// errRedirect is what HTTPClient's CheckRedirect returns: inference never follows redirects.
+var errRedirect = &Error{Code: CodeNetworkError, Message: "the provider answered with a redirect; inference requests never follow redirects"}
+
+// HTTPClient returns an *http.Client using this RoundTripper (e.g. for an OpenAI SDK). It
+// refuses to follow redirects (the call fails with network_error).
+func (c *Client) HTTPClient() *http.Client {
+	return &http.Client{Transport: c, CheckRedirect: func(*http.Request, []*http.Request) error { return errRedirect }}
+}
 
 // Stats returns the binding totals so far.
 func (c *Client) Stats() Stats { c.mu.Lock(); defer c.mu.Unlock(); return c.stats }
 
-// Last returns the proof for the most recent reply whose check finished.
-func (c *Client) Last() *ReplyProof { c.mu.Lock(); defer c.mu.Unlock(); return c.last }
+// Last returns the proof for the most recent reply whose check finished. It is diagnostic
+// state shared by every call on this client: with concurrent calls it may belong to another.
+func (c *Client) Last() *ReplyProof {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.last == nil {
+		return nil
+	}
+	p := *c.last
+	return &p
+}
 
-// Attestation returns the attestation the most recent request was sent under.
-func (c *Client) Attestation() *Attestation { c.mu.Lock(); defer c.mu.Unlock(); return c.current }
+// Attestation returns a copy of the attestation the most recent request was sent under.
+func (c *Client) Attestation() *Attestation {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.current.Clone()
+}
 
-// Settle waits for background checks and returns the totals.
-func (c *Client) Settle() Stats { c.pending.Wait(); return c.Stats() }
+// Settle waits for every background check, including ones registered while it waits, and
+// returns the totals. A check whose reply is never read ends at the read deadline.
+func (c *Client) Settle() Stats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for c.pending > 0 {
+		c.settled.Wait()
+	}
+	return c.stats
+}
 
 // Wire returns the wire in use.
 func (c *Client) Wire() Wire { return c.wire }
 
-func (c *Client) ensure(ctx context.Context, model string) (*Attestation, error) {
+// track registers a background check; the returned function ends it (once).
+func (c *Client) track() func() {
 	c.mu.Lock()
-	stopped := c.stopped
+	c.pending++
 	c.mu.Unlock()
-	if stopped != "" {
-		return nil, newError(CodeTransportStopped, "stopped: %s", stopped)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			c.pending--
+			if c.pending == 0 {
+				c.settled.Broadcast()
+			}
+			c.mu.Unlock()
+		})
+	}
+}
+
+func (c *Client) latched() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped != "" {
+		return newError(CodeTransportStopped, "stopped: %s", c.stopped)
+	}
+	return nil
+}
+
+func (c *Client) ensure(ctx context.Context, model string) (*Attestation, error) {
+	if err := c.latched(); err != nil {
+		return nil, err
 	}
 	var a *Attestation
 	var err error
@@ -195,14 +300,15 @@ func (c *Client) ensure(ctx context.Context, model string) (*Attestation, error)
 		return nil, err
 	}
 	c.mu.Lock()
-	c.current = a
+	c.current = a.Clone()
 	c.mu.Unlock()
 	return a, nil
 }
 
 func (c *Client) record(model string, p ReplyProof) ReplyProof {
 	c.mu.Lock()
-	c.last = &p
+	last := p
+	c.last = &last
 	switch p.Binding {
 	case BindingExact:
 		c.stats.Exact++
@@ -217,13 +323,18 @@ func (c *Client) record(model string, p ReplyProof) ReplyProof {
 	return p
 }
 
-func (c *Client) judge(ctx context.Context, model string, a *Attestation, id, requestHash, responseHash string) ReplyProof {
-	if id == "" {
-		return c.record(model, ReplyProof{Binding: BindingNone, RequestHash: requestHash, ResponseHash: responseHash, Detail: "the reply carried no id to check its signature by"})
+func (c *Client) judge(ctx context.Context, model string, a *Attestation, id ReplyID, requestHash, responseHash string) ReplyProof {
+	if id.Problem != "" || id.ID == "" {
+		detail := id.Problem
+		if detail == "" {
+			detail = "the reply carried no id to check its signature by"
+		}
+		return c.record(model, ReplyProof{Binding: BindingNone, RequestHash: requestHash, ResponseHash: responseHash, Detail: detail})
 	}
 	return c.record(model, CheckReplySignature(ctx, SignatureCheck{
-		Provider: c.opts.Provider, Model: model, Attestation: a, ResponseID: id, RequestHash: requestHash, ResponseHash: responseHash,
-		Client: &http.Client{Transport: c.base, Timeout: 30 * time.Second}, Waits: c.waits,
+		Provider: c.opts.Provider, Model: model, Attestation: a, ResponseID: id.ID, RequestHash: requestHash, ResponseHash: responseHash,
+		Client: &http.Client{Transport: c.base, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		Waits:  c.waits,
 	}))
 }
 
@@ -237,17 +348,16 @@ func (c *Client) refuse(p ReplyProof) error {
 	return newError(code, "The reply was not shown to be the attested enclave's answer to this request (%s, needed %s): %s", p.Binding, c.require, p.Detail)
 }
 
-func (c *Client) afterwards(run func() ReplyProof) {
-	c.pending.Add(1)
-	go func() {
-		defer c.pending.Done()
-		p := run()
-		if p.Binding.rank() < c.require.rank() && c.opts.OnUnverified == "stop" {
-			c.mu.Lock()
+// settleBackground records a background check's proof and latches the client on a failure.
+func (c *Client) settleBackground(p ReplyProof) {
+	if p.Binding.rank() < c.require.rank() && c.opts.OnUnverified == "stop" {
+		c.mu.Lock()
+		if c.stopped == "" {
 			c.stopped = p.Detail
-			c.mu.Unlock()
 		}
-	}()
+		c.mu.Unlock()
+		c.opts.Attestor.Invalidate(c.opts.Provider, "")
+	}
 }
 
 func (c *Client) pinnedFor(spki string) http.RoundTripper {
@@ -266,12 +376,51 @@ func replaceBody(resp *http.Response, req *http.Request, body []byte, contentTyp
 		Status: resp.Status, StatusCode: resp.StatusCode, Proto: resp.Proto, ProtoMajor: resp.ProtoMajor, ProtoMinor: resp.ProtoMinor,
 		Header: resp.Header.Clone(), Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body)), Request: req, TLS: resp.TLS,
 	}
-	out.Header.Del("Content-Encoding")
 	out.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	if contentType != "" {
+		out.Header.Del("Content-Encoding")
 		out.Header.Set("Content-Type", contentType)
 	}
 	return out
+}
+
+func compressed(resp *http.Response) bool {
+	ce := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
+	return ce != "" && !strings.EqualFold(ce, "identity")
+}
+
+const compressedDetail = "compressed reply: the signed hashes cannot be checked against decoded bytes"
+
+// maxReply bounds how much of a reply is held for checking.
+const maxReply = 64 << 20
+
+func readAll(body io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(body, maxReply+1))
+	if err != nil {
+		return nil, networkError(err)
+	}
+	if len(b) > maxReply {
+		return nil, newError(CodeReplyUnsealed, "the reply is larger than %d bytes", maxReply)
+	}
+	return b, nil
+}
+
+// checkTarget allows only POST {base path}/chat/completions on the provider's origin.
+func (c *Client) checkTarget(req *http.Request) error {
+	u := req.URL
+	if u == nil {
+		return unsupported("the request has no URL")
+	}
+	if u.Scheme != c.baseURL.Scheme || u.Host != c.baseURL.Host || u.User != nil {
+		return unsupported("%s://%s is not the attested provider's origin %s://%s", u.Scheme, u.Host, c.baseURL.Scheme, c.baseURL.Host)
+	}
+	if req.Method != http.MethodPost || u.Path != c.basePath+"/chat/completions" {
+		return unsupported("only POST %s/chat/completions is carried, not %s %s", c.basePath, req.Method, u.Path)
+	}
+	if c.wire == WireTLSPinnedGateway && u.Scheme != "https" {
+		return unsupported("tls-pinned-gateway only sends over https")
+	}
+	return nil
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -280,34 +429,34 @@ func (c *Client) RoundTrip(req *http.Request) (*http.Response, error) {
 		defer req.Body.Close()
 	}
 	p := c.opts.Provider
-	base, err := url.Parse(p.BaseURL())
-	if err != nil {
+	if err := c.checkTarget(req); err != nil {
 		return nil, err
 	}
-	u := req.URL
-	if u.Scheme != base.Scheme || u.Host != base.Host || !strings.HasPrefix(u.Path, base.Path) {
-		return nil, newError(CodeUnsupportedRequest, "%s://%s%s is not under the attested provider's %s", u.Scheme, u.Host, u.Path, p.BaseURL())
-	}
-	if !strings.HasSuffix(u.Path, "/chat/completions") || req.Method != http.MethodPost {
-		return nil, newError(CodeUnsupportedRequest, "only POST chat completions are carried, not %s %s", req.Method, u.Path)
-	}
 	if req.Body == nil {
-		return nil, newError(CodeUnsupportedRequest, "the request body must be JSON text")
+		return nil, unsupported("the request body must be JSON text")
 	}
 	raw, err := io.ReadAll(req.Body)
 	if err != nil {
-		return nil, err
+		return nil, unsupported("the request body could not be read: %v", err)
 	}
 	decoded, err := decodeJSON(raw)
 	payload, isObject := decoded.(map[string]any)
 	if err != nil || !isObject {
-		return nil, newError(CodeUnsupportedRequest, "the request body must be a JSON object")
+		return nil, unsupported("the request body must be a JSON object")
 	}
 	model, ok := payload["model"].(string)
 	if !ok || model == "" {
-		return nil, newError(CodeUnsupportedRequest, "the request names no model")
+		return nil, unsupported("the request names no model")
 	}
 	wantedStream := payload["stream"] == true
+	if c.wire == WireE2EE {
+		// Refuse a request shape the codec cannot carry before attesting or sending anything.
+		if checker, ok := p.E2EE().Codec.(RequestChecker); ok {
+			if err := checker.CheckRequest(payload); err != nil {
+				return nil, err
+			}
+		}
+	}
 	ctx := req.Context()
 	attestation, err := c.ensure(ctx, model)
 	if err != nil {
@@ -353,169 +502,230 @@ func (c *Client) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		session = sealed.Session
 		if body, err = marshalJSON(sealed.Body); err != nil {
-			return nil, err
+			return nil, newError(CodeE2EEFailed, "the sealed request could not be written: %v", err)
 		}
 		for k, v := range wire.Headers(sealed.ClientPublicKey, key) {
 			headers.Set(k, v)
 		}
 	} else {
 		if attestation.Gateway == nil || attestation.Gateway.TLSSPKISHA256 == "" {
-			return nil, newError(CodeUnsupportedRequest, "no TLS key observed in the gateway's attestation to pin to")
+			return nil, unsupported("no TLS key observed in the gateway's attestation to pin to")
 		}
 		transport = c.pinnedFor(attestation.Gateway.TLSSPKISHA256)
 	}
 
-	out, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+	out, err := http.NewRequestWithContext(ctx, http.MethodPost, req.URL.String(), bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, unsupported("the request could not be built: %v", err)
 	}
 	out.Header = headers
 	requestHash := SHA256Hex(body)
-	resp, err := transport.RoundTrip(out)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return resp, nil
-	}
 	mode := c.opts.Signatures
 
+	// The latch is checked again immediately before dispatch: a background failure while this
+	// request waited on attestation stops it here.
+	if err := c.latched(); err != nil {
+		return nil, err
+	}
+	done := func() {}
+	if mode == SignaturesBackground {
+		done = c.track()
+	}
+	started := time.Now()
+	resp, err := transport.RoundTrip(out)
+	if err != nil {
+		done()
+		return nil, networkError(err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		done()
+		return resp, nil
+	}
+
 	if session != nil {
-		// A sealed reply is read whole: opened, checked, and only then handed over.
-		bytesIn, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			return nil, err
-		}
-		responseHash := SHA256Hex(bytesIn)
-		events, id, err := ReadReply(string(bytesIn))
-		if err != nil {
-			return nil, err
-		}
-		open := codec.Opener(session)
-		var opened strings.Builder
-		for _, e := range events {
-			if !e.Done {
-				if err := open(e.Value); err != nil {
-					return nil, err
-				}
-			}
-			line, err := Canonical(e)
-			if err != nil {
-				return nil, err
-			}
-			opened.WriteString(line)
-		}
-		deliver := func() (*http.Response, error) {
-			if wantedStream {
-				return replaceBody(resp, req, []byte(opened.String()), "text/event-stream"), nil
-			}
-			agg, err := marshalJSON(AggregateSSE(events))
-			if err != nil {
-				return nil, err
-			}
-			return replaceBody(resp, req, agg, "application/json"), nil
-		}
-		switch mode {
-		case SignaturesOff:
-			return deliver()
-		case SignaturesBackground:
-			bg := context.WithoutCancel(ctx)
-			c.afterwards(func() ReplyProof { return c.judge(bg, model, attestation, id, requestHash, responseHash) })
-			return deliver()
-		}
-		proof := c.judge(ctx, model, attestation, id, requestHash, responseHash)
-		if proof.Binding.rank() < c.require.rank() {
-			return nil, c.refuse(proof)
-		}
-		return deliver()
+		defer done()
+		return c.e2eeReply(ctx, req, resp, model, attestation, codec, session, requestHash, wantedStream, mode)
 	}
 
 	if mode == SignaturesOff {
 		return resp, nil
 	}
 	isJSON := strings.Contains(resp.Header.Get("Content-Type"), "json")
-	idOf := func(b []byte) string {
+	idOf := func(b []byte) ReplyID {
 		if isJSON {
 			v, err := decodeJSON(b)
 			if err != nil {
-				return ""
+				return ReplyID{Problem: "the reply is not JSON"}
 			}
-			return TopID(v)
+			return JSONReplyID(v)
 		}
 		_, id, err := ReadReply(string(b))
 		if err != nil {
-			return ""
+			return ReplyID{Problem: err.Error()}
 		}
 		return id
 	}
+	proofOf := func(ctx context.Context, b []byte) ReplyProof {
+		if compressed(resp) {
+			return c.record(model, ReplyProof{Binding: BindingNone, RequestHash: requestHash, ResponseHash: SHA256Hex(b), Detail: compressedDetail})
+		}
+		return c.judge(ctx, model, attestation, idOf(b), requestHash, SHA256Hex(b))
+	}
 	if mode == SignaturesAwait {
-		bytesIn, err := io.ReadAll(resp.Body)
+		bytesIn, err := readAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
 			return nil, err
 		}
-		proof := c.judge(ctx, model, attestation, idOf(bytesIn), requestHash, SHA256Hex(bytesIn))
+		proof := proofOf(ctx, bytesIn)
 		if proof.Binding.rank() < c.require.rank() {
 			return nil, c.refuse(proof)
 		}
 		return replaceBody(resp, req, bytesIn, ""), nil
 	}
-	// Background: the caller reads as bytes arrive; the check runs on the same bytes at the end.
+	// Background: the caller reads as bytes arrive; the check reads the same bytes on its own
+	// branch, so it sees the whole reply even if the caller stops early, and gives up at the
+	// read deadline (binding none, "incomplete").
 	bg := context.WithoutCancel(ctx)
-	done := make(chan []byte, 1)
-	broke := make(chan error, 1)
-	resp.Body = &teeBody{inner: resp.Body, done: done, broke: broke}
-	c.afterwards(func() ReplyProof {
+	pr, pw := io.Pipe()
+	result := make(chan teeResult, 1)
+	go forward(resp.Body, pw, result)
+	resp.Body = pr
+	go func() {
+		defer done()
+		timer := time.NewTimer(max(c.deadline-time.Since(started), 0))
+		defer timer.Stop()
+		var proof ReplyProof
 		select {
-		case b := <-done:
-			return c.judge(bg, model, attestation, idOf(b), requestHash, SHA256Hex(b))
-		case err := <-broke:
-			return c.record(model, ReplyProof{Binding: BindingNone, RequestHash: requestHash, Detail: "the reply stream broke: " + err.Error()})
+		case r := <-result:
+			if r.err != nil {
+				proof = c.record(model, ReplyProof{Binding: BindingNone, RequestHash: requestHash, Detail: "incomplete: the reply could not be read to its end: " + r.err.Error()})
+			} else {
+				proof = proofOf(bg, r.body)
+			}
+		case <-timer.C:
+			proof = c.record(model, ReplyProof{Binding: BindingNone, RequestHash: requestHash, Detail: fmt.Sprintf("incomplete: the reply was not read to its end within %v", c.deadline)})
 		}
-	})
+		c.settleBackground(proof)
+	}()
 	return resp, nil
 }
 
-// teeBody hands the caller the reply while keeping a copy for the background check. If the
-// caller closes early, the rest is drained so the check still sees the whole reply.
-type teeBody struct {
-	inner    io.ReadCloser
-	buf      bytes.Buffer
-	done     chan []byte
-	broke    chan error
-	finished bool
-}
-
-func (t *teeBody) finish(err error) {
-	if t.finished {
-		return
-	}
-	t.finished = true
+// e2eeReply reads a sealed reply whole, opens it, checks it, and only then hands it over.
+func (c *Client) e2eeReply(ctx context.Context, req *http.Request, resp *http.Response, model string, attestation *Attestation, codec Codec,
+	session *Session, requestHash string, wantedStream bool, mode SignatureMode) (*http.Response, error) {
+	bytesIn, err := readAll(resp.Body)
+	resp.Body.Close()
 	if err != nil {
-		t.broke <- err
-		return
+		return nil, err
 	}
-	t.done <- t.buf.Bytes()
+	responseHash := SHA256Hex(bytesIn)
+	if compressed(resp) {
+		if mode != SignaturesOff {
+			c.settleBackgroundIf(mode, c.record(model, ReplyProof{Binding: BindingNone, RequestHash: requestHash, ResponseHash: responseHash, Detail: compressedDetail}))
+		}
+		return nil, newError(CodeReplyUnsealed, "The reply was refused: it came compressed (%s), so it cannot be opened or bound.", resp.Header.Get("Content-Encoding"))
+	}
+	if !utf8.Valid(bytesIn) {
+		return nil, malformedReply("it is not valid UTF-8.")
+	}
+	events, id, err := ReadReply(string(bytesIn))
+	if err != nil {
+		return nil, err
+	}
+	open := codec.Opener(session)
+	var opened strings.Builder
+	for _, e := range events {
+		if !e.Done {
+			if err := open(e.Value); err != nil {
+				return nil, err
+			}
+		}
+		line, err := Canonical(e)
+		if err != nil {
+			return nil, malformedReply("an event could not be written out again.")
+		}
+		opened.WriteString(line)
+	}
+	var deliverBody []byte
+	contentType := "text/event-stream"
+	if wantedStream {
+		deliverBody = []byte(opened.String())
+	} else {
+		agg, err := AggregateSSE(events)
+		if err != nil {
+			return nil, err
+		}
+		if deliverBody, err = marshalJSON(agg); err != nil {
+			return nil, malformedReply("the folded reply could not be written.")
+		}
+		contentType = "application/json"
+	}
+	deliver := func() (*http.Response, error) { return replaceBody(resp, req, deliverBody, contentType), nil }
+	switch mode {
+	case SignaturesOff:
+		return deliver()
+	case SignaturesBackground:
+		bg := context.WithoutCancel(ctx)
+		finish := c.track()
+		go func() {
+			defer finish()
+			c.settleBackground(c.judge(bg, model, attestation, id, requestHash, responseHash))
+		}()
+		return deliver()
+	}
+	proof := c.judge(ctx, model, attestation, id, requestHash, responseHash)
+	if proof.Binding.rank() < c.require.rank() {
+		return nil, c.refuse(proof)
+	}
+	return deliver()
 }
 
-func (t *teeBody) Read(p []byte) (int, error) {
-	n, err := t.inner.Read(p)
-	t.buf.Write(p[:n])
-	if err == io.EOF {
-		t.finish(nil)
-	} else if err != nil {
-		t.finish(err)
+func (c *Client) settleBackgroundIf(mode SignatureMode, p ReplyProof) {
+	if mode == SignaturesBackground {
+		c.settleBackground(p)
 	}
-	return n, err
 }
 
-func (t *teeBody) Close() error {
-	if !t.finished {
-		_, err := t.buf.ReadFrom(io.LimitReader(t.inner, 64<<20))
-		t.finish(err)
+type teeResult struct {
+	body []byte
+	err  error
+}
+
+// forward copies the reply to the caller's pipe while keeping every byte for the check. If
+// the caller stops reading (closes its end), the rest is still read for the check.
+func forward(src io.ReadCloser, dst *io.PipeWriter, result chan<- teeResult) {
+	defer src.Close()
+	var buf bytes.Buffer
+	toCaller := true
+	chunk := make([]byte, 32<<10)
+	for {
+		n, err := src.Read(chunk)
+		if n > 0 {
+			if buf.Len() <= maxReply {
+				buf.Write(chunk[:n])
+			}
+			if toCaller {
+				if _, werr := dst.Write(chunk[:n]); werr != nil {
+					toCaller = false
+				}
+			}
+		}
+		if err == io.EOF {
+			dst.Close()
+			if buf.Len() > maxReply {
+				result <- teeResult{err: fmt.Errorf("the reply is larger than %d bytes", maxReply)}
+				return
+			}
+			result <- teeResult{body: buf.Bytes()}
+			return
+		}
+		if err != nil {
+			dst.CloseWithError(networkError(err))
+			result <- teeResult{err: err}
+			return
+		}
 	}
-	return t.inner.Close()
 }
 
 // ChatCompletions posts body (any JSON-marshalable value, or []byte) to the provider's
@@ -529,28 +739,28 @@ func (c *Client) ChatCompletions(ctx context.Context, body any) (map[string]any,
 		if m, ok := v.(map[string]any); err == nil && ok {
 			payload = m
 		} else {
-			return nil, newError(CodeUnsupportedRequest, "the request body must be a JSON object")
+			return nil, unsupported("the request body must be a JSON object")
 		}
 	default:
 		data, err := marshalJSON(body)
 		if err != nil {
-			return nil, err
+			return nil, unsupported("the request body is not JSON-marshalable: %v", err)
 		}
 		v, _ := decodeJSON(data)
 		m, ok := v.(map[string]any)
 		if !ok {
-			return nil, newError(CodeUnsupportedRequest, "the request body must be a JSON object")
+			return nil, unsupported("the request body must be a JSON object")
 		}
 		payload = m
 	}
 	delete(payload, "stream")
 	data, err := marshalJSON(payload)
 	if err != nil {
-		return nil, err
+		return nil, unsupported("the request body could not be written: %v", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.opts.Provider.BaseURL()+"/chat/completions", bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL.Scheme+"://"+c.baseURL.Host+c.basePath+"/chat/completions", bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return nil, unsupported("the request could not be built: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.RoundTrip(req)
@@ -558,7 +768,7 @@ func (c *Client) ChatCompletions(ctx context.Context, body any) (map[string]any,
 		return nil, err
 	}
 	defer resp.Body.Close()
-	text, err := io.ReadAll(resp.Body)
+	text, err := readAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -567,9 +777,12 @@ func (c *Client) ChatCompletions(ctx context.Context, body any) (map[string]any,
 	}
 	v, err := decodeJSON(text)
 	if err != nil {
-		return nil, fmt.Errorf("the reply is not JSON: %w", err)
+		return nil, malformedReply("it is not JSON.")
 	}
-	m, _ := v.(map[string]any)
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, malformedReply("it is not a JSON object.")
+	}
 	return m, nil
 }
 
@@ -697,5 +910,5 @@ func judgeSigned(in SignatureCheck, text, sig string, proof func(Binding, string
 	if len(tail) > 40 {
 		tail = tail[len(tail)-40:]
 	}
-	return proof(BindingSigner, fmt.Sprintf("the %s enclave signed for this reply, over other bytes (signed …%s)", enclave.Role, tail), signer)
+	return proof(BindingSigner, fmt.Sprintf("an attested %s enclave key signed other text (…%s): its key is alive, but this does not show it answered this request", enclave.Role, tail), signer)
 }
