@@ -86,7 +86,7 @@ Every attestation and reply check emits a receipt you can log.
 Options are validated when the client is built; a typo is an `unsupported_request` error,
 never a silently weaker setting.
 
-## Tested end to end (2026-12-03)
+## Tested end to end
 
 Against the live providers, Intel PCS and NVIDIA NRAS:
 
@@ -101,12 +101,18 @@ Against the live providers, Intel PCS and NVIDIA NRAS:
 - **Python / Rust / Go**: each passes the shared vectors and its own fake-enclave suite,
   and its own live run gives the same result as Node (7 passed, Venice chat skipped):
 
-| | unit + vector tests | live run |
+| | unit + vector tests (2026-12-03, after spec v2) | live run |
 |---|---|---|
-| js | 53 (`pnpm test`) | `node --env-file=.env e2e/live.ts`, `e2e/browser.ts` |
-| python | 72 (`uv run pytest`) | `uv run python e2e/live.py` |
-| rust | 43 (`cargo test`) | `cargo run --example live` |
-| go | 53 (`go test ./...`) | `go run ./cmd/live` |
+| js | 82 (`pnpm check`) | `node --env-file=<.env> e2e/live.ts`, `e2e/browser.ts` |
+| python | 266 + 1 SDK test (`uv run pytest`) | `uv run python e2e/live.py --env-file <.env>` |
+| rust | 86 (`cargo test`, clippy clean) | `cargo run --example live` |
+| go | 76 tests, 182 with subtests (`go test ./...`, vet clean) | `go run ./cmd/live` |
+
+All four live runs on 2026-12-03 after the spec v2 fixes: 7 passed, Venice chat skipped
+(HTTP 402); every NEAR reply `exact`; a wrong TLS pin refused as a non-retryable
+`network_error`. The browser run verified NVIDIA's relayed keys against the pinned
+intermediates. The README quick start was installed from Git into a clean project and
+run against NEAR (`exact`).
 
 Per-language notes: Python is async-only (httpx; works as an `AsyncOpenAI` transport).
 Go uses a main-branch pseudo-version of `google/go-tdx-guest` (the released v0.3.1 cannot
