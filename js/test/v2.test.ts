@@ -5,7 +5,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { describe, expect, it } from "vitest";
 import { Attestor, type Receipt } from "../src/attestor.ts";
-import { recoverEip191Signer, signEip191 } from "../src/crypto.ts";
+import { e2eeEncrypt, recoverEip191Signer, signEip191 } from "../src/crypto.ts";
 import { checkDstackV1Request, checkNearaiV3Request } from "../src/e2ee.ts";
 import { verifyEnclave } from "../src/enclave.ts";
 import { isTeeError, TeeError, teeErrorOf } from "../src/errors.ts";
@@ -152,6 +152,18 @@ describe("reply shapes", () => {
     expect(out.choices[0]?.message).toMatchObject({ content: "ab", refusal: "no" });
     expect(out.choices[1]?.message).toMatchObject({ reasoning: "think", function_call: { name: "f", arguments: "{}" } });
     expect(() => aggregateSse(`data: ${JSON.stringify({ id: "r", choices: [{ index: 0.5, delta: {} }] })}\n\n`)).toThrow(expect.objectContaining({ code: "reply_unsealed" }));
+  });
+});
+
+describe("dstack-v1 tool shim at the end of a stream", () => {
+  it("hands over text still buffered when the stream ends without a finish reason", async () => {
+    const enclave = fakeEnclave();
+    const sealed = dstackV1.seal({ model: "m", messages: [{ role: "user", content: "x" }] }, enclave.publicKey);
+    const open = dstackV1.opener(sealed.session);
+    const reply = e2eeEncrypt("partial ```act", sealed.session.publicKeyHex);
+    const first = open({ id: "r", choices: [{ index: 0, delta: { content: reply } }] }, false) as { choices: Array<{ delta: { content: string } }> };
+    const tail = open(null, true) as { choices: Array<{ delta: { content?: string } }> } | null;
+    expect(`${first.choices[0]?.delta.content}${tail?.choices[0]?.delta.content ?? ""}`).toBe("partial ```act");
   });
 });
 

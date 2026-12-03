@@ -210,8 +210,22 @@ export const dstackV1: E2eeCodec = {
     return { body, session, clientPublicKey: session.publicKeyHex };
   },
   opener(session) {
-    const parsers = new Map<number, { parser: ToolCallStreamParser; calls: number }>();
-    return (value) => {
+    const parsers = new Map<number, { parser: ToolCallStreamParser; calls: number; done: boolean }>();
+    return (value, final) => {
+      if (final) {
+        // The stream ended: anything a parser still holds is handed over, not lost.
+        const choices = [...parsers.entries()]
+          .filter(([, state]) => !state.done)
+          .map(([index, state]) => {
+            const piece = state.parser.flush();
+            const delta: Json = {};
+            if (piece.content) delta.content = piece.content;
+            if (piece.toolCalls.length > 0) delta.tool_calls = piece.toolCalls.map((call) => ({ index: state.calls++, ...call }));
+            return { index, delta };
+          })
+          .filter((c) => Object.keys(c.delta).length > 0);
+        return choices.length ? { choices } : null;
+      }
       // Only we turn the model's text into tool calls; one the relay wrote is not the model's.
       if (asksForTool(value)) throw unsealed("a tool call outside the sealed text");
       for (const choice of checkReplyEvent(value)) {
@@ -222,10 +236,13 @@ export const dstackV1: E2eeCodec = {
         const holder = choice.delta ?? choice.message;
         if (!holder) continue;
         const index = choice.index ?? 0;
-        const state = parsers.get(index) ?? { parser: new ToolCallStreamParser(), calls: 0 };
+        const state = parsers.get(index) ?? { parser: new ToolCallStreamParser(), calls: 0, done: false };
         parsers.set(index, state);
         const pieces = [state.parser.push(typeof holder.content === "string" ? holder.content : "")];
-        if (choice.finish_reason) pieces.push(state.parser.flush());
+        if (choice.finish_reason) {
+          pieces.push(state.parser.flush());
+          state.done = true;
+        }
         const content = pieces.map((p) => p.content).join("");
         const calls: OpenAiToolCall[] = pieces.flatMap((p) => p.toolCalls);
         if (typeof holder.content === "string" || content) holder.content = content;
@@ -294,7 +311,8 @@ export const nearaiV3: E2eeCodec = {
       if (m.function_call && typeof m.function_call === "object") openFields(m.function_call as Json, ["name", "arguments"]);
       if (m.nearai_tool_result && typeof m.nearai_tool_result === "object") openFields(m.nearai_tool_result as Json, ["output"]);
     };
-    return (value) => {
+    return (value, final) => {
+      if (final) return null;
       for (const choice of checkReplyEvent(value)) {
         if (choice.message) openMessage(choice.message);
         if (choice.delta) openMessage(choice.delta);

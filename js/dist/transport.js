@@ -21,7 +21,12 @@ export function openSse(open) {
     const encoder = new TextEncoder();
     const reader = new ReplyReader();
     const write = (events, controller) => {
-        const out = events.map((e) => (e.done ? canonical(e) : canonical({ done: false, value: open(e.value, false) }))).join("");
+        // At the end, the opener may still hold text (a codec that parses across events): it is flushed before [DONE].
+        const flushed = (e) => {
+            const tail = open(null, true);
+            return `${tail == null ? "" : canonical({ done: false, value: tail })}${canonical(e)}`;
+        };
+        const out = events.map((e) => (e.done ? flushed(e) : canonical({ done: false, value: open(e.value, false) }))).join("");
         if (out)
             controller.enqueue(encoder.encode(out));
     };
