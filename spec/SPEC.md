@@ -1,6 +1,6 @@
 # tee-attest protocol specification
 
-Version 1, 2026-12-03. This is the contract every implementation in this repository
+Version 2, 2026-12-03 (v2 follows an external review; changes are listed in §14). This is the contract every implementation in this repository
 (`js/`, `python/`, `rust/`, `go/`) follows. The TypeScript package is the reference;
 where this document and it disagree, fix one of them.
 
@@ -41,7 +41,13 @@ Fields read (others are ignored and must not be trusted, in particular any
 | `event_log` | array or JSON text | dstack event log; else `info.tcb_info.event_log` |
 | `tls_cert_fingerprint` | hex 64 | gateway only: sha256 of the TLS SPKI it claims |
 | `info.tcb_info` | object or JSON text | carries `app_compose` (the compose file text) and possibly `event_log` |
-| `info.compose_hash`, `info.os_image_hash`, `info.app_id` | hex | claims only; replaced by replayed values when present |
+| `info.compose_hash`, `info.os_image_hash`, `info.app_id` | hex | claims only: shown in check details, never used for policy or pins |
+
+Shape rules (all providers): a required string that is missing, empty or of another type
+is `evidence_malformed` for that enclave, and that enclave fails while its siblings are
+still judged (one bad replica does not abort the others). `nvidia_payload` is JSON text
+or null; an object is malformed. The primary field name wins over its alias
+(`signing_public_key` over `signing_key`, `request_nonce` over `nonce`) even when empty.
 
 ### Provider endpoints
 
@@ -49,9 +55,12 @@ Fields read (others are ignored and must not be trusted, in particular any
 - Evidence: `GET /attestation/report?model=M&nonce=N&signing_algo=ecdsa&include_tls_fingerprint=B`
   with header `x-no-aliasing: true`. Returns `{ gateway_attestation, model_attestations[] }`.
   Ask twice in parallel: `B=true` for the gateway (its report data binds TLS), `B=false`
-  for the model enclaves (plain signer binding).
+  for the model enclaves (plain signer binding). `gateway_attestation` must be present and
+  `model_attestations` must be a non-empty array; anything else is `evidence_malformed`
+  (a model-only response is not accepted for NEAR).
 - Chat: `POST /chat/completions`, OpenAI-compatible.
-- Signature: `GET /signature/{response_id}?model=M&signing_algo=ecdsa` →
+- Signature: `GET /signature/{response_id}?model=M&signing_algo=ecdsa` (the id is
+  path-segment encoded: a space is `%20`, never `+`) →
   `{ text, signature, signing_address, signing_algo, signature_kind }`. 404 until written.
 
 **Venice** (`https://api.venice.ai/api/v1`, `Authorization: Bearer`), `e2ee-*` models
@@ -80,17 +89,35 @@ Collateral that cannot be fetched is an error with code `verifier_unavailable`
 (retryable): never a pass, never a verdict on the enclave.
 
 NVIDIA: POST `nvidia_payload` to `https://nras.attestation.nvidia.com/v3/attest/gpu`.
-The response is `[["JWT", overall], {"GPU-0": token, ...}]`. Every token must verify
-against `https://nras.attestation.nvidia.com/.well-known/jwks.json` with algorithm ES384
-and issuer `https://nras.attestation.nvidia.com`. The overall token's claim
-`x-nvidia-overall-att-result` must be `true`; its `eat_nonce`, when present, must equal
-our nonce. 5xx/429/network → `verifier_unavailable`.
+The response must be exactly `[["JWT", overall], {"GPU-0": token, ...}]`: a two-element
+array, the first `["JWT", <string>]`, the second an object whose every value is a string
+(at least one). Any other shape fails `gpu`. Every token, overall and detached, must
+verify against NVIDIA's JWKS with algorithm ES384, issuer `https://nras.attestation.nvidia.com`,
+and a present, unexpired `exp`. The key is chosen by the token's `kid`; a token without a
+`kid`, or a `kid` matching no key or several, fails. The overall token's claim
+`x-nvidia-overall-att-result` must be `true` and its `eat_nonce` must be present, a string,
+and equal our nonce. 5xx/429/network, or a key set that cannot be fetched or parsed →
+`verifier_unavailable`.
+
+JWKS source: `https://nras.attestation.nvidia.com/.well-known/jwks.json`, authenticated by
+TLS to NVIDIA. A key set fetched any other way (a page reaching it through a relay) is
+not authenticated by that TLS, so each key used must carry an `x5c` chain whose leaf is
+the key, signed by a pinned NVIDIA intermediate: SPKI sha256 of "NVIDIA Attestation Service
+GPU Intermediate 004" `fd32837f954e2c45db073105166dfe6985ae0480bb113fba63b091a75affe896`
+(to 2029-12-08) or "… Intermediate 005" `ba14d00377699189b6762c22c744a9dbdc62aa9396097ada7150426c6ff39afc`
+(to 2030-10-08), read from the live JWKS on 2026-12-03. NVIDIA does not publish the root
+("NVIDIA Attestation Service CA 001") that we could find; the pin list is configurable.
+This applies to browsers (JS); the server ports always fetch NVIDIA's URL directly.
 
 ## 5. Checks
 
 Each enclave produces an ordered list of named checks `{name, ok, detail, optional?}`.
 Names are stable across languages. An enclave is ok when every check is ok or marked
 optional by policy (`optional_checks`).
+
+Only `tcb`, `rtmr3`, `compose` and `gpu` may be optional. `quote`, `no-debug`, `nonce`,
+`signer-binding`, `key-binding`, `tls-observed` and `measurements` are the trust anchors:
+a policy naming one of them is refused at construction with `unsupported_request`.
 
 1. **quote**: Intel DCAP verified the quote. If not, stop: this is the only check.
 2. **tcb**: `tcb_status ∈ policy.allowed_tcb_statuses` (default `["UpToDate"]`).
@@ -100,12 +127,14 @@ optional by policy (`optional_checks`).
    - model (and gateways without TLS binding): `hex(report_data)[0:64] == a ‖ "0"*24`.
    - gateway with TLS binding: `hex(report_data)[0:64] == hex(sha256(bytes(a) ‖ bytes(fp)))`,
      where `fp` is the observed SPKI sha256 if the client observed it, else the claimed
-     `tls_cert_fingerprint`.
+     `tls_cert_fingerprint`. Fingerprints are validated as 64 hex chars before any use or
+     display.
 6. **key-binding** (model only): the encryption key, normalised to `04‖x‖y`, has
    `keccak256(x‖y)[12:] == a`. Without it a relay could keep a genuine quote and
    substitute its own key.
-7. **tls-observed** (gateway, only when the client asked to pin TLS): the SPKI sha256
-   the client saw on a TLS connection to the gateway host equals the one bound.
+7. **tls-observed** (gateway, only when the client asked to pin TLS): ok only when the
+   client observed an SPKI sha256 on a TLS connection to the gateway host AND that observed
+   value satisfies the binding in 5. Only then is it exposed as the gateway's pin.
    A browser cannot see it; there this check is absent and the TLS-pinned wire unavailable.
 8. **rtmr3**: replay the event log: start with 48 zero bytes; for each event with
    `imr == 3`: `d = sha384(le32(event_type) ‖ ":" ‖ utf8(event) ‖ ":" ‖ bytes(event_payload))`;
@@ -114,27 +143,41 @@ optional by policy (`optional_checks`).
 9. **compose**: `c = sha256(utf8(info.tcb_info.app_compose))`; require `c` equal to the
    payload of the RTMR3 event named `compose-hash` AND `hex(mr_config_id) == "01" ‖ c ‖ "0"*30`.
    If the event log is missing or malformed, both `rtmr3` and `compose` fail.
+   Event log rules: a JSON array (after decoding JSON text; `null` is malformed);
+   `imr` and `event_type` are integers (JSON numbers with no fractional part) with
+   `0 ≤ imr ≤ 3` and `0 ≤ event_type < 2^32`; `digest` and `event_payload` are hex, an
+   optional `0x` prefix ignored. `app_compose` must be a string; the empty string is
+   valid and is hashed like any other.
 10. **gpu** (model only, when `policy.require_gpu` (default true) or a payload exists):
     the GPU evidence's `nonce` equals ours and NRAS passes (§4).
 11. **measurements** (enclaves that passed 1–10): see §6.
 
-Measurements recorded for an enclave: `mr_td` (hex), `compose_hash` (from 9),
-`os_image_hash` and `app_id` (from the RTMR3 events `os-image-hash` / `app-id` when
-present, else the report's claims).
+Measurements recorded for an enclave are measured values only: `mr_td` (hex, from the
+quote); `compose_hash` (from 9, only when `rtmr3` and `compose` both passed, else empty);
+`os_image_hash` and `app_id` (the payloads of the RTMR3 events `os-image-hash` / `app-id`,
+only when `rtmr3` passed, else empty; an event present with an empty payload is the empty
+string). The report's `info.*` claims never fill a measurement; a check detail may show them
+labelled as claims.
 
 ## 6. Measurement policy
 
 Combinable, applied in this order:
 - **allow**: a list of `{mr_td?, compose_hash?, os_image_hash?}`; a measurement must
-  match one rule (omitted fields match anything).
+  match one rule (omitted fields match anything). A rule field never matches an empty
+  (unmeasured) value, and a rule with no fields is refused at construction.
 - **pins** (trust on first use): key `"{provider}:{role}:{model}"` → list of
   `{mr_td, compose_hash, os_image_hash, pinned_at}`. First time a key is seen, every
   passing enclave's measurements are pinned (a model may be served by several builds).
   Afterwards an unknown measurement fails unless `accept_new` is set, in which case it is
-  pinned. Pins are written only when every judged enclave passed.
-- **decide**: a callback with the final say.
+  pinned. "First use" is decided per pin key, never across keys. Pins are written only
+  when the whole attestation is accepted (§7), never for a rejected one. Within one
+  process, judging and writing a pin store is serialised (read, judge, write as one step);
+  the file store writes a uniquely named sibling temp file and renames it into place.
+- **decide**: a callback with the final say, called only for enclaves every earlier rule
+  accepted, with `first_use` for that enclave's own key. It can veto, never rescue.
 
-A rejection caused only by `measurements` has code `measurements_changed`.
+A rejection whose failed non-optional checks are all named `measurements` (decided from
+the structured check names, not from text) has code `measurements_changed`.
 
 ## 7. Attestation result
 
@@ -144,8 +187,18 @@ model enclave is ok. `trusted` = enclaves that are ok. Otherwise raise
 `attestation_rejected` with one failure line per failed non-optional check
 (`"{role} {address}: {check}: {detail}"`) and a human report.
 
+Every attempt emits exactly one attestation receipt, including attempts that end in
+`evidence_unavailable`, `evidence_malformed`, `verifier_unavailable` or a pin-store error
+(then `ok: false`, `failures: ["<error code>: <message>"]`).
+
 `attest_cached(provider, model, ttl)`: reuse a passing result younger than `ttl`;
-concurrent callers share one in-flight attestation; rejections are never cached.
+concurrent callers share one in-flight attestation (lookup and flight registration are
+one atomic step); rejections are never cached. `ttl = 0` never reuses a finished result.
+`invalidate` bumps a generation counter; a flight started under an older generation
+still answers its own waiters but is not written to the cache. A flight is owned by the
+attestor, not by its waiters: if every waiter cancels it still finishes and cleans up.
+Returned attestations are immutable (or deep copies): a caller cannot change the keys
+later requests trust.
 
 ## 8. Wires
 
@@ -172,6 +225,17 @@ them into message text (`toolcalls.ts`, the "action block" format) and parses th
 action blocks back into tool calls; an implementation without that shim must refuse
 requests that carry `tools` or `tool_calls`.
 
+Request shape (refuse anything else with `unsupported_request`, naming the field, before
+anything is sent): top-level keys `model`, `messages`, `stream`, `stream_options`,
+`temperature`, `top_p`, `max_tokens`, `max_completion_tokens`, `n`, `stop`, `seed`,
+`presence_penalty`, `frequency_penalty`, `logit_bias`, `logprobs`, `top_logprobs`, `user`,
+`reasoning_effort`, `response_format` (only `{type: "text"}` or `{type: "json_object"}`),
+plus, with the tool shim, `tools`, `tool_choice` (`"auto"` or `"none"`; `"none"` sends no
+tool text; `"required"` and a named function are refused) and `parallel_tool_calls`
+(`true` only). Messages: roles `system`, `developer`, `user`, `assistant` (and `tool` with the
+shim); keys `role`, `content` and the dropped reasoning keys (and, with the shim, `tool_calls`,
+`tool_call_id`). `name`, `audio`, `refusal` and `function_call` are refused.
+
 ### 8.3 `nearai-v3` (NEAR AI Cloud)
 
 Headers: `x-signing-algo: ecdsa`, `x-client-pub-key: <client x‖y, 128 hex, no 04>`,
@@ -192,15 +256,36 @@ Each field is sealed with AAD `base ‖ 0x00 ‖ utf8(label)`:
 | `tool_choice.function.name` | `tool_choice.function.name` |
 | top-level `function_call.name` | `function_call.name` |
 
+Request shape (refuse anything else with `unsupported_request`, naming the field, before
+anything is sent): the top-level keys of §8.2 plus `tools` (each `{type: "function",
+function: {name, description?, parameters?, strict?}}`), `tool_choice` (`"auto"`, `"none"`,
+`"required"`, or `{type: "function", function: {name}}`), `parallel_tool_calls`,
+`function_call` (`"auto"`, `"none"` or `{name}`). `response_format` with `json_schema` is
+refused: its schema would travel readable. Legacy top-level `functions` is refused.
+Messages: roles `system`, `developer`, `user`, `assistant`, `tool`, `function`; keys
+`role`, `content`, `name`, `refusal`, `reasoning_content`, `reasoning`, `audio`
+(`{id?, data?}`), `tool_calls` (`[{id, type: "function", function: {name, arguments}}]`),
+`tool_call_id`, `function_call`. A present `tools[].function.parameters` (including `null`)
+is sealed as its JSON text.
+
 Reply (no AAD): in `choices[].message|delta`, open `content` (or each content part's
 `text`), `reasoning_content`, `reasoning`, `refusal`, `audio.data`,
 `tool_calls[].function.name|arguments`, `function_call.name|arguments`,
 `nearai_tool_result.output`. A present non-empty field that is not sealed is refused.
+Containers are shape-checked before opening: `content` is a string, null, or an array of
+objects each with a string `text`; `audio` an object; `tool_calls` an array of objects
+whose `function` is an object; `function_call` and `nearai_tool_result` objects. A
+wrong-shaped container is `reply_unsealed`, never passed through.
+
+Both codecs: a reply that is not valid UTF-8 is `reply_unsealed`.
 
 ### 8.4 `tls-pinned-gateway` (NEAR, server runtimes only)
 
 Plain OpenAI request over a TLS connection that only completes if the server's SPKI
 sha256 equals the attested gateway's observed one (§5.7). Header `x-no-aliasing: true`.
+The provider base URL must be `https:`: checked when the client is built and again at
+every dispatch. The pinned client is built from fixed settings (no inherited dial hooks,
+proxies or global transports), refuses redirects and never falls back to plain HTTP.
 
 ## 9. Reply signatures
 
@@ -209,21 +294,33 @@ sha256 equals the attested gateway's observed one (§5.7). Header `x-no-aliasing
 The reply id is the `id` of the JSON reply, or the `id` all SSE events share
 (events naming different ids are refused).
 
+Hashes are over the raw bytes on the wire: an implementation never decodes a content
+encoding before hashing. Requests send `accept-encoding: identity`; a reply carrying any
+other `content-encoding` gets binding **none** ("compressed reply").
+
+The reply id must be a non-empty string; an empty id, or SSE events with different ids
+(an empty one counts as different), give binding **none**.
+
 Fetch the signature (poll on 404/429/5xx with backoff; other statuses end it). Recover
 the EIP-191 signer: `keccak256("\x19Ethereum Signed Message:\n" ‖ len ‖ text)`,
-signature `r‖s‖v` (v 27/28 or 0/1). Then:
+signature `r‖s‖v`, `v ∈ {0, 1, 27, 28}` only (any other v is malformed). High-`s`
+signatures are accepted (normalised to low-`s` with the parity flipped before
+recovery). Then:
 
 - signer not among `trusted` addresses → binding **none**
 - text matches the provider's expected text → binding **exact**
   - NEAR model enclave: `"{model}:{request_hash}:{response_hash}"`; NEAR gateway: `"{request_hash}:{response_hash}"`
   - Venice: undocumented; require `text` to end with `"{request_hash}:{response_hash}"`
-- otherwise → binding **signer** (an attested enclave signed for this id, over bytes a
-  relay re-serialized)
+- otherwise → binding **signer**: an attested address signed the returned text. That
+  text does not commit to our bytes, and the signature endpoint and id are supplied by
+  the untrusted relay, so a signature from a different exchange qualifies. `signer` says
+  only that the enclave key is alive; it does **not** associate this reply with the
+  enclave.
 
 No signature after polling → **none**, code `signature_unavailable`.
-A binding below the required one (`exact` default where the provider preserves bytes,
-NEAR; `signer` for relays, Venice) is `signature_mismatch` (or `signature_unavailable`
-for none).
+The required binding defaults to `exact` for every provider. `signer` must be asked for
+explicitly and is unsuitable for executing tool calls. A binding below the required one
+is `signature_mismatch` (or `signature_unavailable` for none).
 
 ## 10. Per-call configuration (the attested client)
 
@@ -232,11 +329,30 @@ for none).
 | `wire` | `e2ee`, `tls-pinned-gateway` | `e2ee` if offered |
 | `attest` | `per-call` or `{ttl}` | ttl 10 min |
 | `signatures` | `await` (hold the reply until checked), `background` (hand over, check after), `off` | `await` |
-| `require` | `exact`, `signer` | per provider (§9) |
+| `require` | `exact`, `signer` | `exact` |
 | `on_unverified` (background) | `stop` (latch the client shut), `warn` | `stop` |
 
-Only `.../chat/completions` under the provider's base URL is carried. Nothing is sent
-before attestation succeeds. Every attestation and reply check emits a **receipt**
+Options are validated when the client is built: any other value (a typo, wrong case,
+`none` for `require`) is `unsupported_request`. Omitted TTL means 10 minutes; an explicit
+0 means no reuse.
+
+Only `POST {base path}/chat/completions` on the provider's origin is carried: the path
+must equal it exactly (no prefix match: `/v10/...` is not under `/v1`). Inference
+requests never follow redirects. Nothing is sent before attestation succeeds.
+The latch is checked when a request is admitted and again immediately before dispatch;
+a request admitted before the latch closed may finish. In background mode, every check
+is tracked from dispatch until it completes; reading the reply has a deadline (default
+120 s), after which the check ends with binding **none** ("incomplete"). `settle` waits for
+every tracked check, including ones registered while it waits.
+
+A non-streaming caller gets the opened SSE stream folded into one chat completion: each
+event's `choices[].delta` or `choices[].message` contributes; string fields `content`
+(or the concatenated `text` of content parts), `reasoning_content`, `reasoning` and
+`refusal` concatenate; `tool_calls` fold by `index` (id, name and arguments
+concatenated); `function_call` name and arguments concatenate; `audio` keeps the last
+`id` and concatenates `data`; `nearai_tool_result` is kept as the last one seen;
+`finish_reason` is the last non-null. `index` values must be non-negative integers (no
+fractional part), otherwise `reply_unsealed`. Every attestation and reply check emits a **receipt**
 (kind, time, ok, provider, model, and for replies binding, signer, hashes, id).
 
 ## 11. Error codes
@@ -245,7 +361,10 @@ before attestation succeeds. Every attestation and reply check emits a **receipt
 `verifier_unavailable` (retryable), `attestation_rejected`, `measurements_changed`,
 `signature_unavailable`, `signature_mismatch`, `e2ee_failed`, `reply_unsealed`,
 `transport_stopped`, `unsupported_request`, `network_error` (the inference request itself
-failed: DNS, connect, TLS; a TLS pin mismatch is reported here and is not retryable).
+failed: DNS, connect, TLS, a broken body; the original error is kept as the cause; a TLS
+pin mismatch is reported here, says `TLS_PIN_MISMATCH`, and is not retryable).
+Implementations never surface a native transport error in place of `network_error`, and
+malformed evidence is always `evidence_malformed`, never a bare exception or panic.
 
 Pin files are JSON `{ "<key>": [ { "mr_td", "compose_hash", "os_image_hash", "pinned_at" } ] }`;
 readers also accept the camelCase spellings written by early versions.
@@ -260,3 +379,33 @@ readers also accept the camelCase spellings written by early versions.
   all to pass; under a different nonce `nonce` must fail; with the `compose-hash` event's
   payload edited (digest cleared), `rtmr3` must fail.
 Regenerate with `js/e2e/record-vectors.ts --live` (needs API keys).
+
+## 13. Known limits (not fixable in a client)
+
+- **Venice `dstack-v1` does not bind the reply key.** The client key travels in a header
+  the enclave does not authenticate, so a relay can substitute its own key and read the
+  reply (and any prompt text the reply quotes). The request itself stays sealed. Use NEAR
+  `nearai-v3` (which binds the client key into every field's AAD) when the answer is
+  sensitive. Needs a provider protocol change.
+- **`signer` binding** proves only that the enclave key signed something (§9).
+- **GPU evidence is not bound to the TD.** The CPU quote and the NVIDIA evidence each
+  carry our nonce, but nothing in the TD report commits to that GPU, so good GPU evidence
+  obtained elsewhere for the same nonce could be paired with a GPU-less VM. Needs the
+  measured software to attest the GPU session.
+- **Exact bindings can be replayed for identical requests.** The signed text covers the
+  hashes of the request and reply but no client challenge, so a relay can answer an
+  identical request byte-for-byte with an earlier signed reply.
+- **Metadata stays visible**: model, sizes, timing, routing and sampling fields.
+- Instances of one model share a signing key: a signature does not say which replica
+  answered.
+
+## 14. Changes in version 2
+
+Trust-anchor checks cannot be optional; `tls-observed` requires the observed key to be
+the bound one; measurements are measured values only; strict NRAS response shape,
+required `eat_nonce` and `exp`, pinned intermediates for relayed key sets; outbound
+request allowlists for both codecs and reply container shape checks; HTTPS-only,
+no-redirect, exact-path dispatch; `require` defaults to `exact` everywhere and options
+are validated; per-key first use, pins written only on acceptance, generation-checked
+cache; latch rechecked at dispatch; receipts for every attempt; raw-byte hashing; v
+restricted to 0/1/27/28; SSE aggregation keeps `message` events and every opened field.
