@@ -1,8 +1,11 @@
 # tee-attest
 
-Check a confidential-AI provider's enclave yourself, on every call if you want, and only
-then send it a prompt: sealed to the key the enclave attested, with the enclave's
-signature on each reply checked against the exact bytes you exchanged.
+Check a confidential-AI provider's enclave yourself (by default once per 10 minutes, or
+before every call), and only then send it a prompt: sealed to the key the enclave
+attested, with the enclave's signature on each reply checked against the exact bytes you
+exchanged.
+
+Agents and new contributors: start with [`AGENTS.md`](AGENTS.md).
 
 One protocol ([`spec/SPEC.md`](spec/SPEC.md)), shared test vectors, four implementations:
 
@@ -11,7 +14,18 @@ One protocol ([`spec/SPEC.md`](spec/SPEC.md)), shared test vectors, four impleme
 | [`js/`](js/README.md) | `@tzarebczan/tee-attest` | Node ≥22.18 and browsers | reference |
 | [`python/`](python/README.md) | `tee_attest` | Python ≥3.11 | port |
 | [`rust/`](rust/README.md) | `tee-attest` | tokio | port |
-| [`go/`](go/README.md) | `github.com/tzarebczan/tee-attest/go` | Go | port |
+| [`go/`](go/README.md) | `github.com/tzarebczan/tee-attest/go` | Go (see `go.mod`) | port |
+
+Each package README has the private-install command (SSH or `gh` access to this repo
+needed; pin a commit).
+
+Is a provider/model verifiably usable right now? `tee-attest verify` (from the JS package)
+prints one JSON object and exits 0 (ok), 1 (rejected), 2 (infrastructure/config) or
+3 (canary refused for billing):
+
+```sh
+NEAR_API_KEY=… npx tee-attest verify --provider near --model Qwen/Qwen3.8-27B --canary
+```
 
 Providers: **NEAR AI Cloud** and **Venice** (both dstack on Intel TDX + NVIDIA GPUs).
 Others plug in through one adapter; see [`spec/PROVIDERS.md`](spec/PROVIDERS.md) for
@@ -32,25 +46,29 @@ a nonce made for this attestation:
 | `no-debug` | not a debug enclave (whose memory its host can read) |
 | `nonce` | the quote commits to our nonce: not a replay |
 | `signer-binding` | the quote commits to the enclave's signing address (gateway: and its TLS key) |
-| `key-binding` | the key we encrypt to is the key behind that address (stops a relay swapping keys) |
+| `key-binding` | the key we encrypt to is the key behind that address (stops a relay swapping its own key in) |
 | `tls-observed` | gateway: the TLS key we actually saw is the bound one (server runtimes) |
 | `rtmr3` | the runtime event log replays to the measured register |
 | `compose` | the app's compose file hash is bound in MRCONFIGID and the log |
 | `gpu` | NVIDIA's service accepts the GPU evidence for our nonce; its tokens are checked against NVIDIA's keys here |
-| `measurements` | the software is one you accept: allowlist, pinned on first use, or your callback |
+| `measurements` | the software is one you accept: allowlist, pinned on first use, or your callback (measured values only, never the report's claims) |
+
+Only `tcb`, `rtmr3`, `compose` and `gpu` can be made optional; the others are the trust
+anchors and a policy that names them is refused.
 
 Then per request:
 
-- **seal**: NEAR `nearai-v3` seals every text field, tool definitions and tool calls
-  included, each bound to its place; Venice `dstack-v1` seals message text (the JS
-  package also moves tools into it). Or, on a server, pin TLS to the attested gateway key.
+- **seal**: NEAR `nearai-v3` seals the content fields (messages, tool definitions and tool
+  calls), each bound to its place; Venice `dstack-v1` seals message text (the JS package
+  also moves tools into it). Anything else that could carry content is refused before
+  sending. Or, on a server, pin TLS (https only, no redirects) to the attested gateway key.
 - **open**: reply text that is not sealed to this request, or a tool call the relay wrote,
   is refused.
 - **sign**: fetch the enclave's signature and judge it `exact` (it signed the hashes of
-  our very bytes), `signer` (an attested enclave signed for this reply, but over bytes a
-  relay re-serialized) or `none`. By configuration the reply is held until checked
-  (`await`), checked after it is handed over (`background`, latching shut on failure), or
-  not checked (`off`).
+  our very bytes), `signer` (an attested key signed some text that does not commit to our
+  bytes: weak, opt-in only, never enough to execute tools) or `none`. By configuration the
+  reply is held until checked (`await`), checked after it is handed over (`background`,
+  latching shut on failure), or not checked (`off`).
 
 Every attestation and reply check emits a receipt you can log.
 
@@ -58,12 +76,15 @@ Every attestation and reply check emits a receipt you can log.
 
 | option | values | default |
 |---|---|---|
-| `attest` | `per-call` (fresh nonce every request) or a TTL | 10 minutes |
+| `attest` | `per-call` (fresh nonce every request) or a TTL (0: no reuse) | 10 minutes |
 | `signatures` | `await`, `background`, `off` | `await` |
-| `require` | `exact`, `signer` | `exact` for NEAR, `signer` for Venice |
+| `require` | `exact`, `signer` | `exact` |
 | `wire` | `e2ee`, `tls-pinned-gateway` | `e2ee` |
 | policy | TCB statuses, GPU required, optional checks | strict |
-| measurements | allowlist, pins, accept-new, callback | in-memory pins |
+| measurements | allowlist, pins, accept-new, callback | in-memory pins (reset at process exit) |
+
+Options are validated when the client is built; a typo is an `unsupported_request` error,
+never a silently weaker setting.
 
 ## Tested end to end (2026-12-03)
 
@@ -109,8 +130,18 @@ From a survey of open-source verifiers (2026-12-03):
 
 Attestation shows which software runs, not that it is free of bugs: NEAR AI was breached
 on 2026-11-08 through a flaw in software inside an attested enclave. Pins tell you when
-the software changes; reviewing the change is still yours. Instances of one model share a
-signing key, so a signature does not say which replica answered.
+the software changes; reviewing the change is still yours.
+
+Not fixable in a client (SPEC §13): Venice's `dstack-v1` does not bind the reply key, so a
+relay could read Venice answers; GPU evidence is not bound to the TD; an identical request
+can be answered with an earlier signed reply (no client challenge in the signed text);
+metadata (model, sizes, timing) stays visible; instances of one model share a signing key.
+
+## Review
+
+Reviewed 2026-12-03 by Codex (three passes: JS and spec security, port conformance, DevX
+and agent use). Spec v2 and the fixes in all four packages follow from it; the protocol
+limits it found are in SPEC §13.
 
 ## Layout
 

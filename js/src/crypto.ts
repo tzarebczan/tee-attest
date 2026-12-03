@@ -41,9 +41,19 @@ export function recoverEip191Signer(text: string, signature: string): string {
   const raw = fromHex(signature);
   if (raw.length !== 65) throw new Error("signature is not 65 bytes");
   const v = raw[64] as number;
+  if (v !== 0 && v !== 1 && v !== 27 && v !== 28) throw new Error(`signature recovery id ${v} is not 0, 1, 27 or 28`);
+  let parity = v >= 27 ? v - 27 : v;
+  let s = BigInt(`0x${toHex(raw.slice(32, 64))}`);
+  // High-s is accepted (SPEC §9): normalise to low-s and flip the parity with it.
+  const n = secp256k1.Point.CURVE().n;
+  if (s > n / 2n) {
+    s = n - s;
+    parity ^= 1;
+  }
   const recovered = new Uint8Array(65);
-  recovered[0] = v >= 27 ? v - 27 : v;
-  recovered.set(raw.slice(0, 64), 1);
+  recovered[0] = parity;
+  recovered.set(raw.slice(0, 32), 1);
+  recovered.set(fromHex(s.toString(16).padStart(64, "0")), 33);
   const compressed = secp256k1.recoverPublicKey(recovered, eip191Digest(text), { prehash: false });
   return ethAddress(secp256k1.Point.fromBytes(compressed).toBytes(false));
 }

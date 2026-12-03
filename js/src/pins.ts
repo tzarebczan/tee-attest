@@ -5,6 +5,7 @@
 // A deployment that matches none is rejected with `measurements_changed` until a person accepts it.
 
 import type { Measurements, Role } from "./enclave.ts";
+import { TeeError } from "./errors.ts";
 
 export interface Pin {
   readonly mrTd: string;
@@ -55,19 +56,45 @@ export const pinKey = (provider: string, role: Role, model: string): string => `
 const same = (pin: Omit<Pin, "pinnedAt">, m: Measurements) =>
   pin.mrTd === m.mrTd && pin.composeHash === m.composeHash && pin.osImageHash === m.osImageHash;
 
+// A rule field never matches an unmeasured (empty) value (SPEC §6).
+const field = (rule: string | undefined, value: string) => rule === undefined || (value !== "" && rule.toLowerCase() === value);
 const matchesAllow = (rule: Partial<Omit<Pin, "pinnedAt">>, m: Measurements) =>
-  (rule.mrTd === undefined || rule.mrTd === m.mrTd) &&
-  (rule.composeHash === undefined || rule.composeHash === m.composeHash) &&
-  (rule.osImageHash === undefined || rule.osImageHash === m.osImageHash);
+  field(rule.mrTd, m.mrTd) && field(rule.composeHash, m.composeHash) && field(rule.osImageHash, m.osImageHash);
+
+/** Refuse a measurement policy that cannot mean what it says. */
+export function validateMeasurementPolicy(policy: MeasurementPolicy): MeasurementPolicy {
+  for (const rule of policy.allow ?? [])
+    if (rule.mrTd === undefined && rule.composeHash === undefined && rule.osImageHash === undefined)
+      throw new TeeError("unsupported_request", "an allow rule with no fields would accept anything");
+  return policy;
+}
 
 export interface MeasurementVerdict {
   readonly ok: boolean;
   readonly detail: string;
 }
 
+export interface MeasurementJudgement {
+  readonly verdicts: MeasurementVerdict[];
+  /** Write the pins this judgement adds. Call only when the whole attestation is accepted. */
+  commit(): Promise<void>;
+}
+
+const locks = new WeakMap<object, Promise<unknown>>();
+
+/** Run `work` with exclusive use of `store` in this process (read, judge, write as one step). */
+export async function withPinLock<T>(store: PinStore | undefined, work: () => Promise<T>): Promise<T> {
+  if (!store) return work();
+  const before = locks.get(store) ?? Promise.resolve();
+  const run = before.then(work, work);
+  locks.set(store, run.catch(() => undefined));
+  return run;
+}
+
 /**
  * Judge every passing enclave of one attestation. Enclaves of one model need
- * not run the same build, so the first check pins every build it sees.
+ * not run the same build, so the first check pins every build it sees. Nothing is
+ * written until `commit()`.
  */
 export async function judgeMeasurements(
   policy: MeasurementPolicy,
@@ -76,27 +103,26 @@ export async function judgeMeasurements(
   model: string,
   enclaves: ReadonlyArray<{ role: Role; measurements: Measurements }>,
   now: () => string = () => new Date().toISOString(),
-): Promise<MeasurementVerdict[]> {
-  const loaded = new Map<string, Pin[] | undefined>();
+): Promise<MeasurementJudgement> {
+  const loaded = new Map<string, Pin[]>();
   const firstUse = new Set<string>();
   const changed = new Set<string>();
   const verdicts: MeasurementVerdict[] = [];
   for (const { role, measurements: m } of enclaves) {
     if (policy.allow && !policy.allow.some((rule) => matchesAllow(rule, m))) {
-      verdicts.push({ ok: false, detail: `measurements (compose ${m.composeHash.slice(0, 16)}…) are not on the allowlist` });
+      verdicts.push({ ok: false, detail: `measurements (compose ${m.composeHash.slice(0, 16) || "unmeasured"}) are not on the allowlist` });
       continue;
     }
     let detail = policy.allow ? "on the allowlist" : "accepted";
     let ok = true;
+    const key = pinKey(provider, role, model);
     if (store) {
-      const key = pinKey(provider, role, model);
       if (!loaded.has(key)) {
         const existing = await store.get(key);
-        loaded.set(key, existing ? [...existing] : undefined);
-        if (!existing) firstUse.add(key);
+        loaded.set(key, existing ? [...existing] : []);
+        if (!existing || existing.length === 0) firstUse.add(key);
       }
-      const list = loaded.get(key) ?? [];
-      loaded.set(key, list);
+      const list = loaded.get(key) as Pin[];
       if (list.some((pin) => same(pin, m))) detail = "matches pinned measurements";
       else if (firstUse.has(key) || policy.acceptNew) {
         list.push({ mrTd: m.mrTd, composeHash: m.composeHash, osImageHash: m.osImageHash, pinnedAt: now() });
@@ -104,12 +130,12 @@ export async function judgeMeasurements(
         detail = firstUse.has(key) ? "first use: measurements pinned" : "new measurements accepted and pinned";
       } else {
         ok = false;
-        detail = `the deployment changed since it was pinned (compose ${m.composeHash.slice(0, 16)}…); review it, then accept`;
+        detail = `the deployment changed since it was pinned (compose ${m.composeHash.slice(0, 16) || "unmeasured"}); review it, then accept`;
       }
     }
     if (ok && policy.decide) {
       try {
-        ok = await policy.decide({ provider, model, role, measurements: m, firstUse: firstUse.size > 0 });
+        ok = (await policy.decide({ provider, model, role, measurements: m, firstUse: firstUse.has(key) })) === true;
         if (!ok) detail = "refused by the measurement callback";
       } catch (error) {
         ok = false;
@@ -118,7 +144,10 @@ export async function judgeMeasurements(
     }
     verdicts.push({ ok, detail });
   }
-  // Pins are only written when every enclave that was judged here is acceptable.
-  if (store && verdicts.every((v) => v.ok)) for (const key of changed) await store.set(key, loaded.get(key) ?? []);
-  return verdicts;
+  return {
+    verdicts,
+    commit: async () => {
+      if (store) for (const key of changed) await store.set(key, loaded.get(key) ?? []);
+    },
+  };
 }

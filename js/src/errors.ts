@@ -39,5 +39,15 @@ export class AttestationRejected extends TeeError {
   }
 }
 
-export const isTeeError = (error: unknown, code?: ErrorCode): error is TeeError =>
-  error instanceof TeeError || (typeof error === "object" && error !== null && typeof (error as TeeError).code === "string" && (code === undefined || (error as TeeError).code === code));
+/** True for a TeeError (or a look-alike crossing a realm), and, when `code` is given, only with that code. Looks through `cause` chains (an SDK may wrap the error). */
+export const isTeeError = (error: unknown, code?: ErrorCode): error is TeeError => teeErrorOf(error, code) !== undefined;
+
+/** The first TeeError in `error` or its `cause` chain (with `code`, if given). */
+export function teeErrorOf(error: unknown, code?: ErrorCode): TeeError | undefined {
+  for (let e: unknown = error, depth = 0; typeof e === "object" && e !== null && depth < 8; e = (e as { cause?: unknown }).cause, depth++) {
+    const candidate = e as TeeError;
+    const looks = e instanceof TeeError || (typeof candidate.code === "string" && typeof candidate.retryable === "boolean");
+    if (looks && (code === undefined || candidate.code === code)) return candidate;
+  }
+  return undefined;
+}

@@ -3,7 +3,8 @@
 // so it runs in a Cloudflare Worker, Deno, Bun, or Node's fetch-style servers.
 //
 // The relay is NOT trusted: every byte it returns is signed by Intel or NVIDIA
-// and checked in the page. It only fixes reachability. It forwards a fixed set
+// and checked in the page (NVIDIA's keys against pinned NVIDIA intermediates,
+// since TLS to NVIDIA does not cover a relayed key set). It only fixes reachability. It forwards a fixed set
 // of paths to fixed hosts, so it is not an open proxy.
 //
 //   GET  {prefix}/intel/{sgx|tdx}/certification/v4/...   -> api.trustedservices.intel.com
@@ -19,16 +20,19 @@ import { INTEL_PCS_URL, NRAS_JWKS_URL, NRAS_URL } from "./verifiers.ts";
 
 const INTEL_ROOT_CRL = "https://certificates.trustedservices.intel.com/IntelSGXRootCA.der";
 const INTEL_PATH = /^\/(sgx|tdx)\/certification\/v4\/(pckcrl|tcb|qe\/identity|rootcacrl)$/;
-const PASS_HEADERS = /^(content-type|sgx-|tcb-info-issuer-chain|sgx-enclave-identity-issuer-chain|sgx-pck-crl-issuer-chain)/i;
+// Only what the verifiers read: the body's type and Intel's issuer chains.
+const PASS_HEADERS = /^(content-type|sgx-enclave-identity-issuer-chain|sgx-pck-certificate-issuer-chain|sgx-pck-crl-issuer-chain|sgx-tcb-info-issuer-chain|tcb-info-issuer-chain)$/i;
 
 export function attestationProxy(options: { prefix?: string; fetch?: typeof globalThis.fetch } = {}): (request: Request) => Promise<Response | null> {
   const prefix = (options.prefix ?? "/attestation").replace(/\/$/, "");
   const doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
   const relay = async (target: string, init?: RequestInit) => {
-    const r = await doFetch(target, init);
+    // Never follow a redirect: the relay goes to fixed hosts only.
+    const r = await doFetch(target, { ...init, redirect: "manual" });
+    if (r.status >= 300 && r.status < 400) return new Response("upstream redirected", { status: 502 });
     const headers = new Headers();
     r.headers.forEach((v, k) => {
-      if (PASS_HEADERS.test(k) || k.toLowerCase().includes("issuer-chain")) headers.set(k, v);
+      if (PASS_HEADERS.test(k)) headers.set(k, v);
     });
     return new Response(await r.arrayBuffer(), { status: r.status, headers });
   };
@@ -41,7 +45,7 @@ export function attestationProxy(options: { prefix?: string; fetch?: typeof glob
       const match = INTEL_PATH.exec(rest);
       if (!match) return new Response("not found", { status: 404 });
       if (match[2] === "rootcacrl") {
-        const r = await doFetch(INTEL_ROOT_CRL);
+        const r = await doFetch(INTEL_ROOT_CRL, { redirect: "manual" });
         if (!r.ok) return new Response("upstream", { status: 502 });
         return new Response(toHex(new Uint8Array(await r.arrayBuffer())), { headers: { "content-type": "text/plain" } });
       }

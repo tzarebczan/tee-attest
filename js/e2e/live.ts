@@ -88,7 +88,9 @@ await step("near tls-pinned-gateway: a wrong pin refuses to connect", async () =
   try {
     await f(`${nearP.baseUrl}/chat/completions`, ask(NEAR_MODEL, "Say hi."));
   } catch (error) {
-    return `refused: ${String((error as Error).cause ?? (error as Error).message).slice(0, 80)}`;
+    const e = error as { code?: string; retryable?: boolean; message?: string };
+    needs(e.code === "network_error" && e.retryable === false && String(e.message).includes("TLS_PIN_MISMATCH"), `wrong error: ${e.code} retryable=${e.retryable} ${e.message}`);
+    return `refused: network_error, not retryable, TLS_PIN_MISMATCH`;
   }
   throw new Error("connected despite a wrong pin");
 });
@@ -98,8 +100,8 @@ await step("venice: attest model enclave", async () => {
   return `${a.trusted.length} enclave trusted, signer ${a.trusted[0]!.signingAddress}`;
 });
 
-await step("venice e2ee (dstack-v1): sealed chat incl. tools-in-text, signature checked", async () => {
-  const f = createAttestedFetch({ attestor, provider: veniceP });
+await step("venice e2ee (dstack-v1): sealed text chat, signature must bind exact bytes", async () => {
+  const f = createAttestedFetch({ attestor, provider: veniceP, require: "exact" });
   try {
     const r = await f(`${veniceP.baseUrl}/chat/completions`, ask(VENICE_MODEL, "Reply with exactly the word: pong"));
     if (r.status === 402) return `SKIP: Venice account has no credit (HTTP 402); attestation above still ran`;

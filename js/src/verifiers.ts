@@ -5,10 +5,11 @@
 // Tests replace these; nothing else touches the network to decide a verdict.
 
 import dcap from "@phala/dcap-qvl";
-import { createRemoteJWKSet, decodeJwt, jwtVerify } from "jose";
+import { decodeProtectedHeader, importJWK, jwtVerify } from "jose";
 import { sha256Hex } from "./crypto.ts";
 import { TeeError } from "./errors.ts";
 import { fromHex, toHex } from "./hex.ts";
+import { checkX5cPinned } from "./x509.ts";
 
 export interface QuoteFacts {
   readonly tcbStatus: string;
@@ -60,11 +61,14 @@ export function dcapVerifier(options: DcapOptions = {}): Verifiers["tdxQuote"] {
     let verified: { status: string; advisory_ids?: string[]; report: { type?: string; data?: Record<string, Uint8Array> } & Record<string, unknown> };
     try {
       const quote = dcap.Quote.parse(bytes);
-      const key = sha256Hex(quote.rawCertChain());
+      const key = `${toHex(bytes.subarray(0, 8))}:${sha256Hex(quote.rawCertChain())}`; // header (version, TEE type) + platform
       let hit = cache.get(key);
       if (!hit || Date.now() - hit.at > ttl) {
         hit = { at: Date.now(), collateral: dcap.getCollateral(pccsUrl, bytes) };
-        hit.collateral.catch(() => cache.delete(key));
+        const mine = hit;
+        hit.collateral.catch(() => {
+          if (cache.get(key) === mine) cache.delete(key);
+        });
         if (ttl > 0) cache.set(key, hit);
       }
       const collateral = await hit.collateral;
@@ -92,32 +96,98 @@ export function dcapVerifier(options: DcapOptions = {}): Verifiers["tdxQuote"] {
 
 export interface NrasOptions {
   url?: string;
+  /** Where the key set is fetched. Default NVIDIA's own (authenticated by TLS to NVIDIA). */
   jwksUrl?: string;
+  /**
+   * A key set fetched from anywhere but NVIDIA's own URL (a relay, for a page) is not
+   * authenticated by TLS, so each key used must chain to one of these intermediates
+   * (SPKI sha256). Default `NVIDIA_NRAS_INTERMEDIATES`.
+   */
+  pinnedIntermediates?: readonly string[];
+  /** Key set reuse, ms. Default 10 minutes. */
+  jwksTtlMs?: number;
   fetch?: typeof fetch;
 }
 
+/** SPKI sha256 of NVIDIA Attestation Service GPU Intermediate 004 (to 2029-12-08) and 005 (to 2030-10-08), read from NVIDIA's live JWKS on 2026-12-03. */
+export const NVIDIA_NRAS_INTERMEDIATES: readonly string[] = [
+  "fd32837f954e2c45db073105166dfe6985ae0480bb113fba63b091a75affe896",
+  "ba14d00377699189b6762c22c744a9dbdc62aa9396097ada7150426c6ff39afc",
+];
+
+type Jwk = { kid?: string; kty?: string; crv?: string; x?: string; y?: string; x5c?: string[]; use?: string; alg?: string };
+
 /**
- * NVIDIA Remote Attestation Service. The returned tokens are checked here
- * against NVIDIA's published JWKS (signature, issuer-agnostic), the overall
- * result must be true, and the token's nonce must be ours.
+ * NVIDIA Remote Attestation Service (SPEC §4). The response shape is checked whole;
+ * every token (overall and per GPU) must verify against NVIDIA's keys (ES384, NVIDIA's
+ * issuer, an unexpired exp), chosen by kid; the overall result must be true and the
+ * overall token must carry our nonce.
  */
 export function nrasVerifier(options: NrasOptions = {}): Verifiers["gpuEvidence"] {
   const url = options.url ?? NRAS_URL;
   const doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
-  const jwks = createRemoteJWKSet(new URL(options.jwksUrl ?? NRAS_JWKS_URL), {
-    [Symbol.for("jose.customFetch")]: options.fetch,
-  } as never);
-  return async (payload, nonce) => {
-    let evidence: { nonce?: string };
+  const jwksUrl = options.jwksUrl ?? NRAS_JWKS_URL;
+  const relayed = new URL(jwksUrl).origin !== new URL(NRAS_JWKS_URL).origin;
+  const pins = options.pinnedIntermediates ?? NVIDIA_NRAS_INTERMEDIATES;
+  const ttl = options.jwksTtlMs ?? 10 * 60_000;
+  let keySet: { at: number; keys: Promise<Jwk[]> } | undefined;
+  const unavailable = (why: string, cause?: unknown) => new TeeError("verifier_unavailable", `NVIDIA key set unavailable: ${why}`, { retryable: true, cause });
+  const loadKeys = (fresh: boolean): Promise<Jwk[]> => {
+    if (!fresh && keySet && Date.now() - keySet.at < ttl) return keySet.keys;
+    const keys = (async () => {
+      let response: Response;
+      try {
+        response = await doFetch(jwksUrl, { headers: { accept: "application/json" }, redirect: "error" });
+      } catch (cause) {
+        throw unavailable(String(cause), cause);
+      }
+      if (!response.ok) throw unavailable(`HTTP ${response.status}`);
+      let body: { keys?: unknown };
+      try {
+        body = (await response.json()) as { keys?: unknown };
+      } catch (cause) {
+        throw unavailable("not JSON", cause);
+      }
+      if (!Array.isArray(body.keys)) throw unavailable("no keys array");
+      return body.keys as Jwk[];
+    })();
+    keySet = { at: Date.now(), keys };
+    keys.catch(() => {
+      if (keySet?.keys === keys) keySet = undefined;
+    });
+    return keys;
+  };
+  const keyFor = async (kid: string) => {
+    let matches = (await loadKeys(false)).filter((k) => k.kid === kid);
+    // NVIDIA rotates keys often: one refetch for a kid we have not seen.
+    if (matches.length === 0) matches = (await loadKeys(true)).filter((k) => k.kid === kid);
+    if (matches.length !== 1) return { error: matches.length ? `kid ${kid} names several keys` : `no NVIDIA key has kid ${kid}` };
+    const jwk = matches[0] as Jwk;
+    if (jwk.kty !== "EC" || jwk.crv !== "P-384" || (jwk.use !== undefined && jwk.use !== "sig")) return { error: `key ${kid} is not a P-384 signing key` };
+    if (relayed) {
+      try {
+        await checkX5cPinned(jwk, pins);
+      } catch (cause) {
+        return { error: `the relayed key ${kid} is not NVIDIA's: ${(cause as Error).message}` };
+      }
+    }
     try {
-      evidence = JSON.parse(payload) as { nonce?: string };
+      return { key: await importJWK({ kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y } as never, "ES384") };
+    } catch (cause) {
+      throw unavailable(`key ${kid} does not import`, cause);
+    }
+  };
+  return async (payload, nonce) => {
+    let evidence: { nonce?: unknown };
+    try {
+      evidence = JSON.parse(payload) as { nonce?: unknown };
     } catch {
       return { pass: false, detail: "GPU evidence is not JSON" };
     }
-    if ((evidence.nonce ?? "").toLowerCase() !== nonce) return { pass: false, detail: "GPU evidence nonce is not ours" };
+    if (typeof evidence?.nonce !== "string" || evidence.nonce.toLowerCase() !== nonce) return { pass: false, detail: "GPU evidence nonce is not ours" };
     let response: Response;
     try {
-      response = await doFetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json" }, body: payload });
+      response = await doFetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json" }, body: payload, redirect: "error" });
     } catch (cause) {
       throw new TeeError("verifier_unavailable", `NRAS unreachable: ${String(cause)}`, { retryable: true, cause });
     }
@@ -125,28 +195,44 @@ export function nrasVerifier(options: NrasOptions = {}): Verifiers["gpuEvidence"
     if (response.status >= 500 || response.status === 429)
       throw new TeeError("verifier_unavailable", `NRAS HTTP ${response.status}`, { retryable: true });
     if (response.status !== 200) return { pass: false, detail: `NRAS rejected the evidence (HTTP ${response.status})` };
-    let tokens: string[];
+    // Exactly [["JWT", overall], { "GPU-0": token, ... }].
+    let overall: string;
+    let detached: string[];
     try {
-      // [["JWT", overall], { "GPU-0": token, ... }]
-      const parsed = JSON.parse(body) as unknown[];
-      const overall = (parsed[0] as unknown[] | undefined)?.[1];
-      const detached = Object.values((parsed[1] ?? {}) as Record<string, unknown>);
-      tokens = [overall, ...detached].filter((t): t is string => typeof t === "string");
-      if (typeof overall !== "string") throw new Error("no overall token");
+      const parsed = JSON.parse(body) as unknown;
+      if (!Array.isArray(parsed) || parsed.length !== 2) throw new Error();
+      const [head, rest] = parsed as [unknown, unknown];
+      if (!Array.isArray(head) || head.length !== 2 || head[0] !== "JWT" || typeof head[1] !== "string") throw new Error();
+      if (typeof rest !== "object" || rest === null || Array.isArray(rest)) throw new Error();
+      const values = Object.values(rest as Record<string, unknown>);
+      if (values.length === 0 || values.some((t) => typeof t !== "string")) throw new Error();
+      overall = head[1];
+      detached = values as string[];
     } catch {
-      return { pass: false, detail: "NRAS response was not understood" };
+      return { pass: false, detail: "NRAS response does not have the expected shape" };
     }
-    try {
-      for (const token of tokens) await jwtVerify(token, jwks, { issuer: NRAS_ISSUER, algorithms: ["ES384"] });
-    } catch (cause) {
-      if (looksLikeNetwork(String(cause))) throw new TeeError("verifier_unavailable", `NVIDIA JWKS unavailable: ${String(cause)}`, { retryable: true, cause });
-      return { pass: false, detail: `an NRAS token's signature did not verify against NVIDIA's keys: ${(cause as Error).message}` };
+    let overallClaims: Record<string, unknown> | undefined;
+    for (const token of [overall, ...detached]) {
+      let kid: unknown;
+      try {
+        kid = decodeProtectedHeader(token).kid;
+      } catch {
+        return { pass: false, detail: "an NRAS token is not a JWT" };
+      }
+      if (typeof kid !== "string" || kid === "") return { pass: false, detail: "an NRAS token names no key (kid)" };
+      const found = await keyFor(kid);
+      if ("error" in found) return { pass: false, detail: found.error as string };
+      try {
+        const { payload: claims } = await jwtVerify(token, found.key, { issuer: NRAS_ISSUER, algorithms: ["ES384"], requiredClaims: ["exp"] });
+        if (token === overall) overallClaims = claims as Record<string, unknown>;
+      } catch (cause) {
+        return { pass: false, detail: `an NRAS token did not verify against NVIDIA's key: ${(cause as Error).message}` };
+      }
     }
-    const claims = decodeJwt(tokens[0] as string) as Record<string, unknown>;
+    const claims = overallClaims as Record<string, unknown>;
     if (claims["x-nvidia-overall-att-result"] !== true) return { pass: false, detail: "NRAS overall result is not true" };
-    const tokenNonce = typeof claims.eat_nonce === "string" ? claims.eat_nonce.toLowerCase() : undefined;
-    if (tokenNonce !== undefined && tokenNonce !== nonce) return { pass: false, detail: "NRAS token nonce is not ours" };
-    return { pass: true, detail: `NRAS overall result true; ${tokens.length} token(s) signed by NVIDIA${tokenNonce ? ", nonce bound" : ""}` };
+    if (typeof claims.eat_nonce !== "string" || claims.eat_nonce.toLowerCase() !== nonce) return { pass: false, detail: "the NRAS token does not carry our nonce" };
+    return { pass: true, detail: `NRAS overall result true, nonce bound; ${1 + detached.length} token(s) signed by NVIDIA${relayed ? " (relayed keys chained to a pinned NVIDIA intermediate)" : ""}` };
   };
 }
 

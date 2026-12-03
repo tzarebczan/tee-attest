@@ -4,6 +4,7 @@
 
 import type { E2eeCodec } from "../e2ee.ts";
 import type { RawReport } from "../enclave.ts";
+import { TeeError } from "../errors.ts";
 
 export interface Evidence {
   /** The provider's own attested gateway, when it fronts models with one. */
@@ -62,10 +63,9 @@ export const bearer = (apiKey: string | undefined): Record<string, string> => (a
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 
 export async function getJson(provider: string, url: string, headers: Record<string, string>, doFetch: typeof fetch): Promise<unknown> {
-  const { TeeError } = await import("../errors.ts");
   let response: Response;
   try {
-    response = await doFetch(url, { headers: { accept: "application/json", ...headers } });
+    response = await doFetch(url, { headers: { accept: "application/json", ...headers }, redirect: "error" });
   } catch (cause) {
     throw new TeeError("evidence_unavailable", `${provider}: network error: ${String(cause)}`, { retryable: true, cause });
   }
@@ -79,9 +79,8 @@ export async function getJson(provider: string, url: string, headers: Record<str
   }
 }
 
+/** One enclave's report. Only the outer shape is checked here; a malformed report fails its own checks (SPEC §3) without aborting its siblings. */
 export function asReport(provider: string, value: unknown): RawReport {
-  const report = value as RawReport | undefined;
-  if (typeof report?.intel_quote !== "string" || typeof report.signing_address !== "string")
-    throw Object.assign(new Error(`${provider}: no enclave evidence in the response`), { code: "evidence_malformed" });
-  return report;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new TeeError("evidence_malformed", `${provider}: an enclave report is not an object`);
+  return value as RawReport;
 }

@@ -11,20 +11,30 @@ export interface DstackEvent {
   readonly event_payload: string;
 }
 
+const isHex = (value: string) => /^(0x)?([0-9a-fA-F]{2})*$/.test(value);
+const unhex = (value: string) => value.replace(/^0x/, "").toLowerCase();
+
+/** Decode and validate an event log (SPEC §5.8): an array; integer imr 0..3 and event_type 0..2^32-1; hex digest and payload. */
 export function decodeEventLog(value: unknown): DstackEvent[] {
   const list: unknown = typeof value === "string" ? JSON.parse(value) : value;
   if (!Array.isArray(list)) throw new Error("the event log is not a list");
   return list.map((item) => {
     const e = item as Partial<DstackEvent>;
     if (
-      typeof e.imr !== "number" ||
-      typeof e.event_type !== "number" ||
+      !Number.isInteger(e.imr) ||
+      (e.imr as number) < 0 ||
+      (e.imr as number) > 3 ||
+      !Number.isInteger(e.event_type) ||
+      (e.event_type as number) < 0 ||
+      (e.event_type as number) > 0xffffffff ||
       typeof e.digest !== "string" ||
+      !isHex(e.digest) ||
       typeof e.event !== "string" ||
-      typeof e.event_payload !== "string"
+      typeof e.event_payload !== "string" ||
+      !isHex(e.event_payload)
     )
       throw new Error("an event in the log is malformed");
-    return e as DstackEvent;
+    return { imr: e.imr as number, event_type: e.event_type as number, digest: unhex(e.digest), event: e.event, event_payload: unhex(e.event_payload) };
   });
 }
 
@@ -38,9 +48,9 @@ export function replayRtmr3(events: readonly DstackEvent[]): string {
   for (const event of events) {
     if (event.imr !== 3) continue;
     const type = new Uint8Array(4);
-    new DataView(type.buffer).setUint32(0, event.event_type >>> 0, true);
+    new DataView(type.buffer).setUint32(0, event.event_type, true);
     const computed = sha384(concat(type, utf8(":"), utf8(event.event), utf8(":"), fromHex(event.event_payload)));
-    if (event.digest && event.digest.toLowerCase() !== toHex(computed))
+    if (event.digest && event.digest !== toHex(computed))
       throw new Error(`event log digest mismatch for RTMR3 event "${event.event}"`);
     rtmr = sha384(concat(rtmr, computed));
   }

@@ -1,6 +1,6 @@
 // Node-only pieces: observe a host's TLS key, pin a fetch to it, keep pins in a file.
 
-import { createHash, X509Certificate } from "node:crypto";
+import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import tls from "node:tls";
@@ -35,7 +35,11 @@ export async function pinnedFetchFactory(): Promise<(spki: string) => typeof glo
         },
       } as never,
     });
-    return ((input: never, init?: RequestInit) => fetch(input, { ...(init as object), dispatcher } as never)) as unknown as typeof globalThis.fetch;
+    return ((input: string | URL, init?: RequestInit) => {
+      // Pinning only means something over TLS, and only to the host we checked: no plain HTTP, no redirects.
+      if (new URL(String(input)).protocol !== "https:") throw new TeeError("unsupported_request", "the pinned wire only sends over https");
+      return fetch(input, { ...(init as object), redirect: "error", dispatcher } as never);
+    }) as unknown as typeof globalThis.fetch;
   };
 }
 
@@ -65,8 +69,10 @@ export function filePins(path: string): PinStore {
       const all = load();
       all[key] = list.map(toStored);
       mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(`${path}.tmp`, `${JSON.stringify(all, null, 2)}\n`);
-      renameSync(`${path}.tmp`, path);
+      // A uniquely named sibling, then an atomic rename: never the target itself, never shared.
+      const temp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+      writeFileSync(temp, `${JSON.stringify(all, null, 2)}\n`, { flag: "wx" });
+      renameSync(temp, path);
     },
   };
 }
