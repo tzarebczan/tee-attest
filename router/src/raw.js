@@ -78,7 +78,9 @@ export function rawTarget(value) {
       const param = params.get(name);
       if (param === null) continue;
       if (!rules[name].test(param)) return;
-      url.searchParams.set(name, param);
+      // PCS accepts either hex case. Keep the same lowercase spelling as AMD chip IDs.
+      const hex = name === "fmspc" || Object.hasOwn(PCK, name);
+      url.searchParams.set(name, hex ? param.toLowerCase() : param);
     }
     // An unknown or repeated key leaves more input pairs than canonical pairs.
     if (params.size !== url.searchParams.size) return;

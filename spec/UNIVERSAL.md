@@ -690,11 +690,12 @@ refused with 413.
 The router caches vendor answers by URL. For POST, AMD certificates stay cached for 30 days and Intel's
 answers for up to an hour. TCB info and QE identity JSON are also capped
 at their `nextUpdate`. Binary CRLs use the hourly TTL. The engine checks expiration on
-every verification, including cache hits. Concurrent requests for the same URL share one
-upstream request. Cache reads and writes time out within one second. An abandoned request
-can only be joined until its deadline. A vendor's 429 or 503 starts or extends a cooldown
-during which that host is not contacted (callers get 503 and `Retry-After`), and upstream
-concurrency per host is capped. A fleet behind one router asks AMD for a given VCEK once.
+every verification, including cache hits. Concurrent requests for the same canonical URL
+share one cache lookup, upstream refresh and cache write. Cache reads and writes time out
+within one second. An abandoned request can only be joined until its deadline. A vendor's
+429 or any 5xx response starts or extends a cooldown during which that host is not contacted.
+Callers without a usable cached answer get 503 and `Retry-After`. Upstream concurrency per
+host is capped. A fleet behind one router asks AMD for a given VCEK once.
 Because collateral is evidence (§4.4), the cache needs no trust: a poisoned entry can only
 cause a rejection. The single flight and the limits live in one process or one Worker isolate;
 the cache itself can be shared (a KV namespace on Workers).
@@ -702,8 +703,11 @@ the cache itself can be shared (a KV namespace on Workers).
 POST fetches only URLs the engine derives from evidence. Raw GET accepts exactly one `url`
 from the [router allowlist](../router/README.md#raw-collateral) for AMD VCEK certificates,
 chains and CRLs, Intel PCS v4 and Intel SGX CA files. Invalid targets return 400 before any
-fetch. GET checks framing and size, leaves signature verification to the caller and uses
-separate freshness and bounded stale-on-error windows. Both methods use HTTPS on the three
+fetch. GET lowercases Intel hex query values and AMD chip IDs before caching or fetching.
+It checks framing and size and leaves signature verification to the caller. During cooldown,
+GET may serve stale answers within the [documented limits](../router/README.md#raw-collateral)
+with `Cache-Control: no-store`. Intel JSON must still be before `nextUpdate` when returned,
+including after a cache write. Both methods use HTTPS on the three
 vendor hosts, follow no redirects and share host cooldowns. A request cannot supply the time
 or a trust anchor. The router has no authentication or request rate limit of its own.
 

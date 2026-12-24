@@ -79,7 +79,8 @@ other targets return 400 before any vendor request.
   `tdqe/identity` and, for SGX only, `pckcrl` and `pckcert`.
 - `certificates.trustedservices.intel.com` for the [listed SGX root and PCK CA files](src/raw.js).
 
-GET checks size (512 KiB maximum) and format on fetch and cache read. Verify signatures, validity and roots
+GET lowercases Intel hex query values and AMD chip IDs before lookup and fetch.
+It checks size (512 KiB maximum) and format on fetch and cache read. Verify signatures, validity and roots
 locally. Malformed upstream responses return 502. Raw entries use separate keys in the same
 store and share POST's host limits and stats. AMD certificates stay fresh for 24 hours, AMD
 CRLs for 5 minutes and Intel answers for up to an hour. On 429, cooldown or 5xx, the router
@@ -105,10 +106,12 @@ const { collateral: fetched, sources } = await collateral.forNeeds(verdict.error
   Intel's answers are kept for up to an hour. For TCB info and QE identity JSON, the cache
   also stops at `nextUpdate`. Binary CRLs use the hourly TTL. The engine checks expiry on
   every verification, including cache hits. A 404 is remembered for a minute.
-- **One upstream request per URL.** Concurrent callers that need the same URL share it. A stalled cache read or write times out within one second.
-- **Rate limits are obeyed.** A vendor's 429 or 503 starts a cooldown for that host (its
-  `Retry-After`, else 30 s, at most 10 min). Overlapping pauses keep the latest deadline. Until it ends the host is not contacted and
-  callers fail at once with `CollateralError` code `rate_limited` and `retryAfterSeconds`.
+- **One upstream request per URL.** Concurrent callers share the cache lookup, any refresh
+  and the cache write. A stalled cache read or write times out within one second.
+- **Host cooldowns.** A vendor's 429 or any 5xx response pauses requests to that host for
+  its `Retry-After` interval (default 30 s, capped at 10 min). Overlapping pauses keep the
+  latest deadline. During the pause, requests without a usable cache entry fail with
+  `CollateralError` code `rate_limited` and `retryAfterSeconds`.
 - **At most two requests at a time per host**, and a bounded queue behind them.
 - **The cache needs no trust.** Collateral is evidence: the engine checks every certificate,
   CRL and signed document against its pinned roots on every call. A poisoned cache entry can

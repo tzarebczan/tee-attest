@@ -34,6 +34,49 @@ test("raw GET: exact bytes, safe headers, 50 cold callers, canonical keys and pe
   assert.equal(vendors.requests.length, targets.length);
 });
 
+test("raw GET: a second cold caller joins the pending store lookup", async () => {
+  const { raw, store, vendors, stats } = setup();
+  const started = Promise.withResolvers();
+  const lookup = Promise.withResolvers();
+  let reads = 0;
+  store.get = () => {
+    if (++reads > 1) return undefined;
+    started.resolve();
+    return lookup.promise;
+  };
+  const first = raw(crl);
+  await started.promise;
+  const second = raw(crl);
+  const during = await stats();
+  lookup.resolve(undefined);
+  for (const response of await Promise.all([first, second])) await checkBytes(response, vendors.answers.get(crl)(), "*");
+  assert.equal(during.coalesced, 1);
+  assert.equal(reads, 1);
+  assert.equal(vendors.count(crl), 1);
+});
+
+test("raw GET: equivalent Intel hex values share a flight and a persistent cache entry", async () => {
+  const { raw, vendors, store, start } = setup();
+  const tcb = new URL(urls.intel.tcb_info);
+  tcb.searchParams.set("fmspc", "00806f050000");
+  vendors.answers.set(tcb.href, vendors.answers.get(urls.intel.tcb_info));
+  const pck = new URL(targets.find((url) => url.includes("/pckcert?")));
+  const certificate = vendors.answers.get(pck.href);
+  pck.searchParams.set("cpusvn", "ab".repeat(16));
+  pck.searchParams.set("pcesvn", "00ef");
+  pck.searchParams.set("pceid", "00cd");
+  vendors.answers.set(pck.href, certificate);
+  for (const url of [tcb, pck]) {
+    const upper = new URL(url);
+    for (const [name, value] of url.searchParams) upper.searchParams.set(name, value.toUpperCase());
+    const expected = vendors.answers.get(url.href);
+    for (const response of await Promise.all([raw(upper.href), raw(url.href)])) await checkBytes(response, expected(), "*");
+    await checkBytes(await start()(rawPath(upper.href)), expected(), "*");
+  }
+  assert.deepEqual(vendors.requests, [tcb.href, pck.href]);
+  assert.equal(store.entries.size, 2);
+});
+
 test("raw GET: reject malformed, ambiguous and non-vendor addresses before any I/O", async () => {
   const { get, vendors, store } = setup();
   let reads = 0;
@@ -87,35 +130,36 @@ test("raw GET: recheck KV bytes and sanitize stored headers, even with CORS disa
   assert.equal(vendors.count(crl), 2);
 });
 
-test("raw GET: CRL stale on 5xx and 429 only, cooldown spans AMD URLs and POST, then expires", async () => {
-  const { vendors, raw, now, stats, get } = setup();
-  const good = vendors.answers.get(crl);
-  assert.equal((await raw(crl)).headers.get("cache-control"), "public, max-age=300");
-  now.now += 299;
-  assert.equal((await raw(crl)).headers.get("cache-control"), "public, max-age=1");
-  now.now++;
-  for (const status of [500, 429]) {
+for (const status of [429, 500]) {
+  test(`raw GET: HTTP ${status} serves stale CRLs and starts a cooldown across AMD URLs and POST`, async () => {
+    const { vendors, raw, now, stats, get } = setup();
+    const good = vendors.answers.get(crl);
+    assert.equal((await raw(crl)).headers.get("cache-control"), "public, max-age=300");
+    now.now += 299;
+    assert.equal((await raw(crl)).headers.get("cache-control"), "public, max-age=1");
+    now.now++;
     vendors.answers.set(crl, () => new Response(null, { status, headers: { "retry-after": "48" } }));
-    const stale = await raw(crl);
-    await checkBytes(stale, good(), "*");
-    assert.equal(stale.headers.get("cache-control"), "no-store");
-  }
-  now.now += 8;
-  await checkBytes(await raw(crl), good(), "*");
-  const limited = await raw(urls.chain.Milan);
-  assert.equal(limited.status, 503);
-  assert.equal(limited.headers.get("retry-after"), "40");
-  const { provider, evidence } = milan.request;
-  assert.equal((await get("/v1/collateral", { method: "POST", body: JSON.stringify({ request: { provider, evidence } }) })).status, 503);
-  assert.equal(vendors.requests.length, 3);
-  assert.equal((await stats()).rate_limited, 1);
-  assert.ok((await stats()).cooldown_fast_fails >= 3);
-  assert.equal((await raw(urls.intel.tcb_info)).status, 200);
-  now.now += 40;
-  assert.equal((await raw(urls.chain.Milan)).headers.get("cache-control"), "public, max-age=86400");
-  now.now += 3600;
-  assert.equal((await raw(crl)).status, 503);
-});
+    for (const elapsed of [0, 8]) {
+      now.now += elapsed;
+      const stale = await raw(crl);
+      await checkBytes(stale, good(), "*");
+      assert.equal(stale.headers.get("cache-control"), "no-store");
+    }
+    const limited = await raw(urls.chain.Milan);
+    assert.equal(limited.status, 503);
+    assert.equal(limited.headers.get("retry-after"), "40");
+    const { provider, evidence } = milan.request;
+    assert.equal((await get("/v1/collateral", { method: "POST", body: JSON.stringify({ request: { provider, evidence } }) })).status, 503);
+    assert.deepEqual(vendors.requests, [crl, crl]);
+    assert.equal((await stats()).rate_limited, 1);
+    assert.ok((await stats()).cooldown_fast_fails >= 3);
+    assert.equal((await raw(urls.intel.tcb_info)).status, 200);
+    now.now += 40;
+    assert.equal((await raw(urls.chain.Milan)).headers.get("cache-control"), "public, max-age=86400");
+    now.now += 3600;
+    assert.equal((await raw(crl)).status, 503);
+  });
+}
 
 test("raw GET: Intel nextUpdate bounds both freshness and fallback", async () => {
   const { vendors, raw, now } = setup();
@@ -126,6 +170,30 @@ test("raw GET: Intel nextUpdate bounds both freshness and fallback", async () =>
   now.now += 5;
   vendors.answers.set(url, () => new Response(null, { status: 503 }));
   assert.equal((await raw(url)).status, 503);
+});
+
+test("raw GET: reject Intel JSON that passes nextUpdate during a pending store write", async () => {
+  const { vendors, raw, now, store } = setup();
+  const url = urls.intel.tcb_info;
+  const { tcbInfo } = await vendors.answers.get(url)().json();
+  const deadline = Date.parse(tcbInfo.nextUpdate) / 1000;
+  now.now = deadline - 1;
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const save = store.set;
+  store.set = async (...args) => {
+    started.resolve();
+    await finish.promise;
+    save(...args);
+  };
+  const pending = raw(url);
+  await started.promise;
+  now.now = deadline + 1;
+  finish.resolve();
+  const response = await pending;
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(store.entries.size, 1);
 });
 
 test("raw GET: recorded PCS answers preserve original signed document bytes and encoded PEM chains", async () => {

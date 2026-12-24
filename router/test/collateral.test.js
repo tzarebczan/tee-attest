@@ -264,8 +264,8 @@ test("a full queue is refused at once instead of growing", async () => {
   assert.deepEqual((await Promise.all(results)).sort(), ["busy", "busy", "not_found", "not_found", "not_found"]);
 });
 
-test("after a 429 the host is left alone until Retry-After has passed", async () => {
-  for (const status of [429, 503]) {
+test("after a 429 or 5xx the host is left alone until Retry-After has passed", async () => {
+  for (const status of [429, 500, 503, 599]) {
     const vendors = fakeVendors();
     const good = vendors.answers.get(urls.vcek.Milan);
     vendors.answers.set(urls.vcek.Milan, () => new Response("slow down", { status, headers: { "retry-after": "30" } }));
@@ -320,7 +320,7 @@ test("a vendor that cannot be reached or answers with an error is an error that 
   });
   await assert.rejects(down.forNeeds(tdxNeeds), { code: "upstream", retryable: true });
   const vendors = fakeVendors();
-  vendors.answers.set(urls.intel.qe_identity, () => new Response("oops", { status: 500 }));
+  vendors.answers.set(urls.intel.qe_identity, () => new Response("oops", { status: 400 }));
   const source = createCollateralSource({ fetch: vendors.fetch, now: clockAt(TDX_NOW) });
   await assert.rejects(source.forNeeds(tdxNeeds), { code: "upstream" });
   // The error was not cached: the next call asks again.

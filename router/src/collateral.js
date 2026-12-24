@@ -34,7 +34,7 @@ const RETRYABLE = new Set(["rate_limited", "busy", "upstream"]);
 /**
  * Why collateral could not be had. `code`:
  *   not_allowed   a need names an address that is not a vendor's; nothing was fetched
- *   rate_limited  the vendor asked for a pause; `retryAfterSeconds` says how long
+ *   rate_limited  the vendor host is cooling down; `retryAfterSeconds` says how long
  *   busy          too many requests are already waiting for that vendor
  *   upstream      the vendor could not be reached or answered with an error
  *   not_found     the vendor has no such certificate or document
@@ -76,7 +76,7 @@ function vendorUrl(value) {
   return url;
 }
 
-/** Seconds to stay away from a host that answered 429 or 503. `Retry-After` is seconds or an HTTP date. */
+/** Seconds to stay away from a host that answered 429 or 5xx. `Retry-After` is seconds or an HTTP date. */
 function pauseSeconds(header, now, limits) {
   let seconds = limits.cooldownSeconds;
   if (typeof header === "string" && /^\s*\d+\s*$/.test(header)) seconds = Number(header);
@@ -284,7 +284,7 @@ export function createCollateralSource(options) {
   const counters = { hits: 0, misses: 0, coalesced: 0, rate_limited: 0, cooldown_fast_fails: 0, upstream_errors: 0, store_errors: 0 };
   /** @type {Record<string, number>} */
   const upstreamRequests = Object.fromEntries(VENDOR_HOSTS.map((host) => [host, 0]));
-  /** @type {Map<string, { expiresAt: number, promise: ReturnType<typeof fromUpstream> }>} */
+  /** @type {Map<string, { expiresAt: number, promise: ReturnType<typeof lookup> }>} */
   const inflight = new Map();
   /** @type {Map<string, number>} */
   const coolingUntil = new Map();
@@ -293,7 +293,7 @@ export function createCollateralSource(options) {
     const left = (coolingUntil.get(host) ?? 0) - now();
     if (left <= 0) return;
     counters.cooldown_fast_fails++;
-    throw new CollateralError("rate_limited", `${host} asked for a pause; not asking it again for ${left} s`, { retryAfterSeconds: left, host });
+    throw new CollateralError("rate_limited", `${host} is cooling down for ${left} s`, { retryAfterSeconds: left, host });
   }
 
   // Validate both vendor and stored answers. The raw route has no engine step after this.
@@ -324,6 +324,7 @@ export function createCollateralSource(options) {
     } catch {
       throw bad;
     }
+    answer.hardDeadline = deadline;
     answer.expires = Math.min(answer.expires ?? Infinity, deadline, at + raw.ttl);
     answer.staleUntil = Math.min(answer.expires + raw.stale, deadline);
   }
@@ -396,14 +397,14 @@ export function createCollateralSource(options) {
         throw new CollateralError("upstream", `could not reach ${host}`, { host });
       }
       const status = response.status;
-      if (status === 429 || status === 503) {
+      if (status === 429 || (status >= 500 && status < 600)) {
         const at = now();
         const until = at + pauseSeconds(response.headers.get("retry-after"), at, limits);
         coolingUntil.set(host, Math.max(coolingUntil.get(host) ?? 0, until));
         counters.rate_limited++;
         await response.body?.cancel().catch(() => {});
         const seconds = Math.max(0, Math.ceil(coolingUntil.get(host) - now()));
-        throw new CollateralError("rate_limited", `${host} answered HTTP ${status}, cooling down for ${seconds} s`, { retryAfterSeconds: seconds, host });
+        throw new CollateralError("rate_limited", `${host} answered HTTP ${status}, cooling down for ${seconds} s`, { retryAfterSeconds: seconds, host, status });
       }
       if (status === 404) {
         await response.body?.cancel().catch(() => {});
@@ -449,50 +450,45 @@ export function createCollateralSource(options) {
     }
   }
 
-  /** One vendor answer, from the cache, from a request already under way, or from the vendor. */
-  async function load(url, raw) {
+  async function lookup(url, raw, isCurrent) {
     // Keep the raw policy separate from engine answers. PCK URLs can exceed KV's key limit.
     const key = raw ? `raw:${await sha256Hex(utf8(url.href))}` : url.href;
-    const late = () => new CollateralError("upstream", `gave up waiting for ${url.hostname}`, { host: url.hostname });
-    // A cancelled Worker's timers and finally may never run. Check the lease here too.
-    const join = () => {
-      const entry = inflight.get(key);
-      if (!entry) return;
-      const left = entry.expiresAt - Date.now();
-      if (left <= 0) {
-        inflight.delete(key);
-        return;
-      }
-      counters.coalesced++;
-      return withDeadline(entry.promise, left, late);
-    };
-    let pending = join();
-    if (pending) return { answer: await pending, from: /** @type {const} */ ("upstream") };
     const cached = await read(key, raw);
-    if (cached && (!raw || cached.expires > now())) {
+    if (cached && cached.expires > now()) {
       counters.hits++;
       return { answer: cached, from: /** @type {const} */ ("cache") };
     }
-    // Asked again: another caller may have started the request while the cache was read.
-    pending = join();
-    if (!pending) {
-      counters.misses++;
-      const entry = { expiresAt: Date.now() + leaseMs, promise: /** @type {any} */ (undefined) };
-      inflight.set(key, entry);
-      const isCurrent = () => inflight.get(key) === entry && Date.now() < entry.expiresAt;
-      const refresh = fromUpstream(url, isCurrent, key, raw).catch((error) => {
-        if (cached?.staleUntil > now() && (error.code === "rate_limited" || error.status >= 500)) {
-          counters.hits++;
-          return cached;
-        }
-        throw error;
-      });
-      entry.promise = withDeadline(refresh, leaseMs, late);
-      pending = entry.promise.finally(() => {
-        if (inflight.get(key) === entry) inflight.delete(key);
-      });
+    counters.misses++;
+    try {
+      const answer = await fromUpstream(url, isCurrent, key, raw);
+      return { answer, from: /** @type {const} */ ("upstream") };
+    } catch (error) {
+      if (error.code !== "rate_limited" || !(cached?.staleUntil > now())) throw error;
+      counters.hits++;
+      return { answer: cached, from: /** @type {const} */ ("cache") };
     }
-    return { answer: await pending, from: /** @type {const} */ ("upstream") };
+  }
+
+  /** Share the cache lookup, any refresh and its write under one lease per canonical URL. */
+  function load(url, raw) {
+    const key = raw ? `raw:${url.href}` : url.href;
+    const late = () => new CollateralError("upstream", `gave up waiting for ${url.hostname}`, { host: url.hostname });
+    // A cancelled Worker's timers and finally may never run. Check the lease here too.
+    const pending = inflight.get(key);
+    const at = Date.now();
+    if (pending && pending.expiresAt > at) {
+      counters.coalesced++;
+      return withDeadline(pending.promise, pending.expiresAt - at, late);
+    }
+
+    // Defer all I/O until the complete entry is visible to other callers.
+    const isCurrent = () => inflight.get(key) === entry && Date.now() < entry.expiresAt;
+    const work = Promise.resolve().then(() => lookup(url, raw, isCurrent));
+    const entry = { expiresAt: at + leaseMs, promise: withDeadline(work, leaseMs, late) };
+    inflight.set(key, entry);
+    return entry.promise.finally(() => {
+      if (inflight.get(key) === entry) inflight.delete(key);
+    });
   }
 
   async function intel(need, sources) {
@@ -599,7 +595,10 @@ export function createCollateralSource(options) {
       target.ttl = Math.min(target.ttl, ttl[vendor]);
       const { answer } = await load(target.url, target);
       if (answer.status !== 200) throw new CollateralError("not_found", "no such vendor collateral");
-      const left = Math.floor(answer.expires - now());
+      // A write or a joined flight can finish after Intel's deadline, even on a fresh fetch.
+      const at = now();
+      if (!(at < answer.hardDeadline)) throw new CollateralError("upstream", "Intel collateral reached nextUpdate");
+      const left = Math.floor(answer.expires - at);
       return { body: answer.body, headers: answer.headers, cacheControl: left > 0 ? `public, max-age=${left}` : "no-store" };
     },
 
