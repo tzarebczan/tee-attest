@@ -75,6 +75,8 @@ other targets return 400 before any vendor request.
 - `kdsintf.amd.com/vcek/v1/{Milan,Genoa,Bergamo,Siena,Turin}/` followed by `cert_chain`, `crl`
   or a 16–128 digit hex chip ID with SPL values (0–255) from `fmcSPL`, `blSPL`, `teeSPL`,
   `snpSPL` and `ucodeSPL`.
+- `kdsintf.amd.com/vlek/v1/{Milan,Genoa,Bergamo,Siena,Turin}/` followed by `cert_chain` or
+  `crl`. AMD publishes no VLEK certificate, so no other `vlek` path is accepted.
 - `api.trustedservices.intel.com/{sgx,tdx}/certification/v4/` for `tcb`, `qe/identity`,
   `tdqe/identity` and, for SGX only, `pckcrl` and `pckcert`.
 - `certificates.trustedservices.intel.com` for the [listed SGX root and PCK CA files](src/raw.js).

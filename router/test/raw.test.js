@@ -28,7 +28,7 @@ test("raw GET: exact bytes, safe headers, 50 cold callers, canonical keys and pe
   assert.equal(counts.misses, targets.length);
   assert.ok(counts.coalesced > 0);
   assert.ok(counts.hits >= targets.length);
-  assert.equal(counts.upstream_requests["kdsintf.amd.com"], 4);
+  assert.equal(counts.upstream_requests["kdsintf.amd.com"], 6);
   const restart = start();
   for (const url of targets) await checkBytes(await restart(rawPath(url)), vendors.answers.get(url)(), "*");
   assert.equal(vendors.requests.length, targets.length);
