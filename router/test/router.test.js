@@ -121,6 +121,37 @@ test("a VCEK that came with the evidence: only the chain is fetched, and the rig
   assert.deepEqual(rejected.body.verdict.checks.map((c) => [c.name, c.ok]), [["quote", false]]);
 });
 
+for (const cached of ["Milan", "Genoa", "none"]) {
+  test(`AMD cooldown with a supplied Milan VCEK and cached chain: ${cached}`, async () => {
+    const { request, expect } = vector("snp.json", "real-milan-chain-missing");
+    const { router, vendors, collateral } = routerAt(MILAN_NOW);
+    if (cached !== "none") await collateral.forNeeds(expect.needs.filter((need) => need.product === cached));
+    vendors.requests.length = 0;
+    const unavailable = () => new Response(null, { status: 500, headers: { "retry-after": "42" } });
+    vendors.answers.set(urls.chain.Milan, unavailable);
+    if (cached === "Milan") {
+      // A fresh Milan chain skips its upstream, so start the host cooldown on the VCEK.
+      vendors.answers.set(urls.vcek.Milan, unavailable);
+      await assert.rejects(collateral.forNeeds(milan.expect.needs), { code: "rate_limited" });
+    }
+
+    const answer = await call(router, "/v1/verify", { request });
+    if (cached === "Milan") {
+      assert.equal(answer.status, 200);
+      assert.equal(answer.body.verdict.ok, true);
+      assert.equal(answer.body.collateral, "cache");
+      assert.deepEqual(vendors.requests, [urls.vcek.Milan]);
+    } else {
+      assert.equal(answer.status, 503);
+      assert.equal(answer.headers.get("retry-after"), "42");
+      assert.equal(answer.body.verdict.result, "verifier_unavailable");
+      assert.equal(answer.body.verdict.error.collateral_error.code, "rate_limited");
+      assert.deepEqual(answer.body.verdict.error.needs, expect.needs);
+      assert.deepEqual(vendors.requests, [urls.chain.Milan]);
+    }
+  });
+}
+
 test("100 verifications of one report at once: one VCEK request and one chain request", async () => {
   const vendors = fakeVendors();
   const clock = clockAt(MILAN_NOW);

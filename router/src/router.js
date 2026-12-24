@@ -2,10 +2,12 @@
 //
 // A verdict is an answer, also when it rejects: it comes back with 200. The exception is
 // `verifier_unavailable`, which is 503 with Retry-After, because asking again can help.
-// What a request cannot do: set the time, set a trust root, register a provider, or name an
-// address to fetch. Those are the operator's, given to createRouter.
+// What a request cannot do: set the time, set a trust root, or register a provider.
+// Only the raw collateral GET accepts a URL, under a closed vendor allowlist.
 
 import { isObject, nestsDeeperThan, text } from "./bytes.js";
+import { CollateralError } from "./collateral.js";
+import { rawTarget } from "./raw.js";
 import { signReceipt } from "./receipt.js";
 import { createVerifier } from "./verify.js";
 
@@ -75,7 +77,7 @@ async function readJson(request, limit, allowed) {
  * @param {{
  *   engine?: import("@tzarebczan/tee-attest-wasm").Engine,
  *   pool?: import("@tzarebczan/tee-attest-wasm").VerifierPool,
- *   collateral?: Parameters<typeof createVerifier>[0]["collateral"],
+ *   collateral?: Parameters<typeof createVerifier>[0]["collateral"] & { raw?: ReturnType<typeof import("./collateral.js").createCollateralSource>["raw"] },
  *   host?: import("./verify.js").HostOptions,
  *   now?: () => number,
  *   receipts?: { privateKey: CryptoKey, kid: string, publicJwk: object, issuer?: string },
@@ -140,6 +142,38 @@ export function createRouter(options) {
     return json(503, { error, hardware, needs }, unavailableHeaders(error.retry_after_seconds));
   }
 
+  async function rawCollateral(request) {
+    const url = new URL(request.url);
+    if (!/^\?url=[^&]+$/.test(url.search) || url.href.includes("#")) throw unsupported("expected exactly one url parameter");
+    const value = url.searchParams.get("url");
+    // Enforce the HTTP allowlist even with a custom source. The built-in source also
+    // validates its own callers, which can use it independently of this router.
+    if (!rawTarget(value)) throw unsupported("expected an allowlisted vendor collateral URL");
+    if (!options.collateral?.raw) {
+      throw new HttpError(503, "verifier_unavailable", "no raw collateral source configured", unavailableHeaders());
+    }
+    try {
+      const { body, headers, cacheControl } = await options.collateral.raw(value);
+      const out = new Headers(headers);
+      out.set("cache-control", cacheControl);
+      out.set("x-content-type-options", "nosniff");
+      if (allowOrigin) {
+        out.set("access-control-allow-origin", allowOrigin);
+        const expose = Object.keys(headers).filter((name) => name.endsWith("-issuer-chain"));
+        if (expose.length) out.set("access-control-expose-headers", expose.join(", "));
+      }
+      return new Response(body, { headers: out });
+    } catch (error) {
+      if (!(error instanceof CollateralError)) throw error;
+      if (error.code === "not_allowed") throw unsupported(error.message);
+      if (error.code === "not_found") throw new HttpError(404, error.code, error.message);
+      if (error.code === "rate_limited" || error.code === "busy") {
+        throw new HttpError(503, error.code, error.message, unavailableHeaders(error.retryAfterSeconds));
+      }
+      throw new HttpError(502, error.code, error.message);
+    }
+  }
+
   /** @type {Record<string, Record<string, (request: Request) => Promise<Response> | Response>>} */
   const routes = {
     "/healthz": { GET: async () => json(200, { ok: true, engine: await verifier.engineInfo() }) },
@@ -147,7 +181,7 @@ export function createRouter(options) {
     "/v1/keys": { GET: () => json(200, { keys: receipts ? [receipts.publicJwk] : [] }) },
     "/v1/stats": { GET: () => json(200, stats()) },
     "/v1/verify": { POST: verify },
-    "/v1/collateral": { POST: collateralFor },
+    "/v1/collateral": { GET: rawCollateral, POST: collateralFor },
   };
 
   async function handle(request) {

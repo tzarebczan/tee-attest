@@ -8,7 +8,8 @@
 //
 // Only Web APIs are used, so this runs in Node, in a Worker and in a browser.
 
-import { fromBase64, isObject, text, toBase64, toHex } from "./bytes.js";
+import { fromBase64, isObject, sha256Hex, text, toBase64, toHex, utf8 } from "./bytes.js";
+import { plausibleBinary, rawContentType, rawTarget } from "./raw.js";
 import { createMemoryStore } from "./store.js";
 
 /** The only hosts ever contacted, with the paths the engine's needs use on each. */
@@ -26,12 +27,14 @@ const DEFAULT_LIMITS = { perHost: 2, maxQueue: 256, cooldownSeconds: 30, maxCool
 /** The response headers that carry a part of the collateral. Nothing else of a response is kept. */
 const KEPT_HEADERS = ["sgx-pck-crl-issuer-chain", "tcb-info-issuer-chain", "sgx-tcb-info-issuer-chain", "sgx-enclave-identity-issuer-chain"];
 
+const keptHeaders = (raw) => raw ? ["content-type", ...(raw.issuers ?? [])] : KEPT_HEADERS;
+
 const RETRYABLE = new Set(["rate_limited", "busy", "upstream"]);
 
 /**
  * Why collateral could not be had. `code`:
  *   not_allowed   a need names an address that is not a vendor's; nothing was fetched
- *   rate_limited  the vendor asked for a pause; `retryAfterSeconds` says how long
+ *   rate_limited  the vendor host is cooling down; `retryAfterSeconds` says how long
  *   busy          too many requests are already waiting for that vendor
  *   upstream      the vendor could not be reached or answered with an error
  *   not_found     the vendor has no such certificate or document
@@ -42,7 +45,7 @@ export class CollateralError extends Error {
   /**
    * @param {string} code
    * @param {string} message
-   * @param {{ retryAfterSeconds?: number, host?: string }} [details]
+   * @param {{ retryAfterSeconds?: number, host?: string, status?: number }} [details]
    */
   constructor(code, message, details = {}) {
     super(message);
@@ -51,6 +54,7 @@ export class CollateralError extends Error {
     this.retryable = RETRYABLE.has(code);
     this.retryAfterSeconds = details.retryAfterSeconds;
     this.host = details.host;
+    this.status = details.status;
   }
 }
 
@@ -72,7 +76,7 @@ function vendorUrl(value) {
   return url;
 }
 
-/** Seconds to stay away from a host that answered 429 or 503. `Retry-After` is seconds or an HTTP date. */
+/** Seconds to stay away from a host that answered 429 or 5xx. `Retry-After` is seconds or an HTTP date. */
 function pauseSeconds(header, now, limits) {
   let seconds = limits.cooldownSeconds;
   if (typeof header === "string" && /^\s*\d+\s*$/.test(header)) seconds = Number(header);
@@ -234,7 +238,7 @@ function signedDocument(answer, member, what) {
   if (!isObject(parsed) || !isObject(parsed[member]) || inner === undefined) throw bad(`has no ${member}`);
   if (JSON.stringify(JSON.parse(inner)) !== JSON.stringify(parsed[member])) throw bad(`names ${member} twice`);
   if (typeof signature !== "string" || !/^([0-9a-fA-F]{2})+$/.test(signature)) throw bad("has no signature");
-  return { text: inner, signature: signature.toLowerCase(), nextUpdate: parsed[member].nextUpdate };
+  return { text: inner, signature: signature.toLowerCase(), document: parsed[member] };
 }
 
 /** Intel sends each issuer chain as a URL-encoded PEM text in a response header. */
@@ -261,16 +265,23 @@ function issuerChain(answer, names, what) {
  *   now?: () => number,
  *   ttl?: { amd?: number, intel?: number, negative?: number },
  *   limits?: { perHost?: number, maxQueue?: number, cooldownSeconds?: number, maxCooldownSeconds?: number, timeoutMs?: number, maxResponseBytes?: number },
- * }} options `now` gives Unix seconds; the times to live are seconds.
+ * }} options `now` gives Unix seconds or milliseconds (12+ digits). TTLs are in seconds.
  */
 export function createCollateralSource(options) {
   // Called as a plain function: a Worker's fetch refuses to run as a method of another object.
   const doFetch = options?.fetch;
   if (typeof doFetch !== "function") throw new TypeError("createCollateralSource needs the fetch to reach the vendors with");
   const store = options.store ?? createMemoryStore();
-  const now = options.now ?? (() => Math.floor(Date.now() / 1000));
+  const clock = options.now;
+  const nowMs = () => {
+    if (!clock) return Date.now();
+    const value = clock();
+    return value >= 100_000_000_000 ? value : value * 1000;
+  };
+  const now = () => nowMs() / 1000;
   const ttl = { ...DEFAULT_TTL, ...options.ttl };
   const limits = { ...DEFAULT_LIMITS, ...options.limits };
+  const rawLimit = Math.min(512 * 1024, limits.maxResponseBytes);
   const leaseMs = limits.timeoutMs + 5000;
   const acquire = createLimiter(limits.perHost, limits.maxQueue, leaseMs);
   // A slow store costs a cache miss, never the vendor answer or an unbounded wait.
@@ -279,30 +290,68 @@ export function createCollateralSource(options) {
   const counters = { hits: 0, misses: 0, coalesced: 0, rate_limited: 0, cooldown_fast_fails: 0, upstream_errors: 0, store_errors: 0 };
   /** @type {Record<string, number>} */
   const upstreamRequests = Object.fromEntries(VENDOR_HOSTS.map((host) => [host, 0]));
-  /** @type {Map<string, { expiresAt: number, promise: ReturnType<typeof fromUpstream> }>} */
+  /** @type {Map<string, { expiresAt: number, promise: ReturnType<typeof lookup> }>} */
   const inflight = new Map();
   /** @type {Map<string, number>} */
   const coolingUntil = new Map();
 
   function refuseWhileCooling(host) {
-    const left = (coolingUntil.get(host) ?? 0) - now();
+    const left = Math.ceil((coolingUntil.get(host) ?? 0) - now());
     if (left <= 0) return;
     counters.cooldown_fast_fails++;
-    throw new CollateralError("rate_limited", `${host} asked for a pause; not asking it again for ${left} s`, { retryAfterSeconds: left, host });
+    throw new CollateralError("rate_limited", `${host} is cooling down for ${left} s`, { retryAfterSeconds: left, host });
   }
 
-  async function read(key) {
+  // Validate both vendor and stored answers. The raw route has no engine step after this.
+  function checkRaw(answer, raw) {
+    const { body, headers } = answer;
+    const bad = new CollateralError("malformed", "unexpected vendor collateral");
+    if (!body.length || body.length > rawLimit) throw bad;
+    headers["content-type"] = rawContentType(headers["content-type"], raw.format);
+    const atMs = nowMs();
+    let deadlineMs = Infinity;
+    try {
+      if (raw.issuers) {
+        const present = raw.issuers.filter((name) => headers[name] !== undefined);
+        if (!present.length) throw bad;
+        for (const name of present) {
+          const chain = issuerChain(answer, [name], raw.format);
+          const begin = chain.indexOf("-----BEGIN CERTIFICATE-----");
+          if (/[^ -~]/.test(headers[name]) || begin < 0 || chain.indexOf("-----END CERTIFICATE-----", begin) < 0) throw bad;
+        }
+      }
+      if (raw.format === "tcbInfo" || raw.format === "enclaveIdentity") {
+        const { document, signature } = signedDocument(answer, raw.format, raw.format);
+        if (!Number.isInteger(document.version) || document.version < 1 || signature.length < 128) throw bad;
+        if (typeof document.issueDate !== "string" || !Number.isFinite(Date.parse(document.issueDate))) throw bad;
+        deadlineMs = Date.parse(document.nextUpdate);
+        if (typeof document.nextUpdate !== "string" || !(deadlineMs > atMs)) throw bad;
+      } else if (!plausibleBinary(body, raw.format)) throw bad;
+    } catch {
+      throw bad;
+    }
+    answer.hardDeadlineMs = deadlineMs;
+    answer.expires = Math.min(answer.expires ?? Infinity, deadlineMs / 1000, atMs / 1000 + raw.ttl);
+    answer.staleUntil = Math.min(answer.expires + raw.stale, deadlineMs / 1000);
+  }
+
+  async function read(key, raw) {
     let record;
     try {
       const stored = await cacheOperation(store.get(key));
       if (typeof stored !== "string") return undefined;
       record = JSON.parse(stored);
       // An entry that is not ours, or is past its time, is the same as no entry.
-      if (!isObject(record) || record.v !== 1 || typeof record.expires !== "number" || record.expires <= now()) return undefined;
+      if (!isObject(record) || record.v !== 1 || !Number.isFinite(record.expires)) return undefined;
       if (record.status !== 200 && record.status !== 404) return undefined;
+      const stale = raw && record.status === 200 ? raw.stale : 0;
+      if (record.expires + stale <= now()) return undefined;
       const headers = {};
-      for (const name of KEPT_HEADERS) if (typeof record.headers?.[name] === "string") headers[name] = record.headers[name];
-      return { status: record.status, headers, body: fromBase64(typeof record.body === "string" ? record.body : "") };
+      for (const name of keptHeaders(raw)) if (typeof record.headers?.[name] === "string") headers[name] = record.headers[name];
+      if (raw && record.body?.length > 4 * Math.ceil(rawLimit / 3)) return undefined;
+      const answer = { status: record.status, headers, body: fromBase64(typeof record.body === "string" ? record.body : ""), expires: record.expires };
+      if (raw && answer.status === 200) checkRaw(answer, raw);
+      return answer;
     } catch {
       counters.store_errors++;
       return undefined;
@@ -311,9 +360,13 @@ export function createCollateralSource(options) {
 
   async function write(key, answer, seconds) {
     if (!(seconds > 0)) return;
-    const record = { v: 1, status: answer.status, headers: answer.headers, body: toBase64(answer.body), expires: now() + Math.floor(seconds) };
+    const at = now();
+    const expires = answer.expires ?? at + Math.floor(seconds);
+    const record = { v: 1, status: answer.status, headers: answer.headers, body: toBase64(answer.body), expires };
+    // KV must retain the entry past its fresh lifetime for a bounded stale fallback.
+    const retain = (answer.staleUntil ?? expires) - at;
     try {
-      await cacheOperation(store.set(key, JSON.stringify(record), Math.floor(seconds)));
+      await cacheOperation(store.set(key, JSON.stringify(record), Math.floor(retain)));
     } catch {
       // A store that cannot write costs a fetch next time, not this answer.
       counters.store_errors++;
@@ -333,7 +386,7 @@ export function createCollateralSource(options) {
     return Number.isFinite(nextUpdate) ? Math.min(ttl.intel, nextUpdate - now()) : ttl.intel;
   }
 
-  async function fromUpstream(url, isCurrent) {
+  async function fromUpstream(url, isCurrent, key, raw) {
     const host = url.hostname;
     refuseWhileCooling(host);
     const release = await acquire(host);
@@ -350,82 +403,100 @@ export function createCollateralSource(options) {
         throw new CollateralError("upstream", `could not reach ${host}`, { host });
       }
       const status = response.status;
-      if (status === 429 || status === 503) {
+      if (status === 429 || (status >= 500 && status < 600)) {
         const at = now();
         const until = at + pauseSeconds(response.headers.get("retry-after"), at, limits);
         coolingUntil.set(host, Math.max(coolingUntil.get(host) ?? 0, until));
         counters.rate_limited++;
         await response.body?.cancel().catch(() => {});
         const seconds = Math.max(0, Math.ceil(coolingUntil.get(host) - now()));
-        throw new CollateralError("rate_limited", `${host} answered HTTP ${status}, cooling down for ${seconds} s`, { retryAfterSeconds: seconds, host });
+        throw new CollateralError("rate_limited", `${host} answered HTTP ${status}, cooling down for ${seconds} s`, { retryAfterSeconds: seconds, host, status });
       }
       if (status === 404) {
         await response.body?.cancel().catch(() => {});
         const answer = { status: 404, headers: {}, body: new Uint8Array(0) };
-        if (isCurrent()) await write(url.href, answer, ttl.negative);
+        if (isCurrent()) await write(key, answer, ttl.negative);
         return answer;
       }
       if (status !== 200 || response.redirected) {
         counters.upstream_errors++;
         await response.body?.cancel().catch(() => {});
         const what = response.redirected || response.type === "opaqueredirect" || (status >= 300 && status < 400) ? "a redirect, which is not followed" : `HTTP ${status}`;
-        throw new CollateralError("upstream", `${host} answered with ${what}`, { host });
+        throw new CollateralError("upstream", `${host} answered with ${what}`, { host, status });
       }
       let body;
       try {
-        body = await readBounded(response, limits.maxResponseBytes, host);
+        body = await readBounded(response, raw ? rawLimit : limits.maxResponseBytes, host);
       } catch (error) {
         counters.upstream_errors++;
         throw error instanceof CollateralError ? error : new CollateralError("upstream", `the answer of ${host} broke off`, { host });
       }
       const headers = {};
-      for (const name of KEPT_HEADERS) {
+      for (const name of keptHeaders(raw)) {
         const value = response.headers.get(name);
         if (value !== null) headers[name] = value;
       }
       const answer = { status: 200, headers, body };
-      if (isCurrent()) await write(url.href, answer, lifetime(url, answer));
+      if (raw) {
+        try {
+          const length = response.headers.get("content-length");
+          if (length !== null && !response.headers.has("content-encoding") && Number(length) !== body.length) {
+            throw new CollateralError("malformed", "incomplete vendor collateral");
+          }
+          checkRaw(answer, raw);
+        } catch (error) {
+          counters.upstream_errors++;
+          throw error;
+        }
+      }
+      if (isCurrent()) await write(key, answer, raw ? answer.expires - now() : lifetime(url, answer));
       return answer;
     } finally {
       release();
     }
   }
 
-  /** One vendor answer, from the cache, from a request already under way, or from the vendor. */
-  async function load(url) {
-    const key = url.href;
-    const late = () => new CollateralError("upstream", `gave up waiting for ${url.hostname}`, { host: url.hostname });
-    // A cancelled Worker's timers and finally may never run. Check the lease here too.
-    const join = () => {
-      const entry = inflight.get(key);
-      if (!entry) return;
-      const left = entry.expiresAt - Date.now();
-      if (left <= 0) {
-        inflight.delete(key);
-        return;
-      }
-      counters.coalesced++;
-      return withDeadline(entry.promise, left, late);
-    };
-    let pending = join();
-    if (pending) return { answer: await pending, from: /** @type {const} */ ("upstream") };
-    const cached = await read(key);
-    if (cached) {
+  async function lookup(url, raw, isCurrent, cacheOnly) {
+    // Keep the raw policy separate from engine answers. PCK URLs can exceed KV's key limit.
+    const key = raw ? `raw:${await sha256Hex(utf8(url.href))}` : url.href;
+    const cached = await read(key, raw);
+    if (cached && cached.expires > now()) {
       counters.hits++;
       return { answer: cached, from: /** @type {const} */ ("cache") };
     }
-    // Asked again: another caller may have started the request while the cache was read.
-    pending = join();
-    if (!pending) {
-      counters.misses++;
-      const entry = { expiresAt: Date.now() + leaseMs, promise: /** @type {any} */ (undefined) };
-      inflight.set(key, entry);
-      entry.promise = withDeadline(fromUpstream(url, () => inflight.get(key) === entry && Date.now() < entry.expiresAt), leaseMs, late);
-      pending = entry.promise.finally(() => {
-        if (inflight.get(key) === entry) inflight.delete(key);
-      });
+    if (cacheOnly) return undefined;
+    counters.misses++;
+    try {
+      const answer = await fromUpstream(url, isCurrent, key, raw);
+      return { answer, from: /** @type {const} */ ("upstream") };
+    } catch (error) {
+      if (error.code !== "rate_limited" || !(cached?.staleUntil > now())) throw error;
+      counters.hits++;
+      return { answer: cached, from: /** @type {const} */ ("cache") };
     }
-    return { answer: await pending, from: /** @type {const} */ ("upstream") };
+  }
+
+  /** Share the cache lookup, any refresh and its write under one lease per canonical URL. */
+  function load(url, raw, cacheOnly = false) {
+    // A cache-only miss must never suppress a normal caller's refresh.
+    const key = cacheOnly ? `cache:${url.href}` : raw ? `raw:${url.href}` : url.href;
+    const late = () => new CollateralError("upstream", `gave up waiting for ${url.hostname}`, { host: url.hostname });
+    // A cancelled Worker's timers and finally may never run. Check the lease here too.
+    const pending = inflight.get(key);
+    const at = Date.now();
+    if (pending && pending.expiresAt > at) {
+      counters.coalesced++;
+      return withDeadline(pending.promise, pending.expiresAt - at, late);
+    }
+
+    // Defer all I/O until the complete entry is visible to other callers.
+    const isCurrent = () => inflight.get(key) === entry && Date.now() < entry.expiresAt;
+    const work = Promise.resolve().then(() => lookup(url, raw, isCurrent, cacheOnly));
+    const entry = { expiresAt: at + leaseMs, promise: withDeadline(work, leaseMs, late) };
+    inflight.set(key, entry);
+    return entry.promise.finally(() => {
+      if (inflight.get(key) === entry) inflight.delete(key);
+    });
   }
 
   async function intel(need, sources) {
@@ -472,18 +543,29 @@ export function createCollateralSource(options) {
   async function amd(needs, sources) {
     const leaves = needs.filter((need) => need.kind === "amd-kds-vcek").map((need) => ({ product: need.product, url: vendorUrl(need.url) }));
     const chains = needs.filter((need) => need.kind === "amd-kds-chain").map((need) => ({ product: need.product, url: vendorUrl(need.url) }));
+    let cooldown;
+    const loadCandidate = async (url) => {
+      // After the first cooldown error, only fresh entries can complete a candidate.
+      if (cooldown) return load(url, undefined, true);
+      try {
+        return await load(url);
+      } catch (error) {
+        if (!(error instanceof CollateralError) || error.code !== "rate_limited") throw error;
+        cooldown = error;
+        return undefined;
+      }
+    };
     const chainOf = async ({ url }) => {
-      const { answer, from } = await load(url);
-      if (answer.status !== 200) return undefined;
+      const loaded = await loadCandidate(url);
+      if (loaded?.answer.status !== 200) return undefined;
       let pem;
       try {
-        pem = text(answer.body);
+        pem = text(loaded.answer.body);
       } catch {
         pem = "";
       }
       if (!pem.includes("-----BEGIN CERTIFICATE-----")) throw new CollateralError("malformed", "AMD's certificate chain is not PEM text");
-      sources.push({ url: url.href, from });
-      return pem;
+      return { pem, source: { url: url.href, from: loaded.from } };
     };
 
     if (leaves.length === 0) {
@@ -491,48 +573,69 @@ export function createCollateralSource(options) {
       // candidate; the engine accepts only the one that signed the VCEK.
       const found = [];
       for (const chain of chains) {
-        const pem = await chainOf(chain);
-        if (pem !== undefined) found.push({ snp_certs: [pem] });
+        const loaded = await chainOf(chain);
+        if (!loaded) continue;
+        sources.push(loaded.source);
+        found.push({ snp_certs: [loaded.pem] });
       }
-      if (found.length === 0) throw new CollateralError("not_found", "AMD has no certificate chain for this report");
-      return { collateral: found[0], alternatives: found.slice(1) };
+      if (found.length === 0) throw cooldown ?? new CollateralError("not_found", "AMD has no certificate chain for this report");
+      return { collateral: found[0], alternatives: found.slice(1), ...(cooldown && { cooldownError: cooldown }) };
     }
 
     let failure;
     for (const leaf of leaves) {
       let loaded;
       try {
-        loaded = await load(leaf.url);
+        loaded = await loadCandidate(leaf.url);
       } catch (error) {
-        // While AMD asks for a pause no other candidate would be asked either.
         if (!(error instanceof CollateralError) || error.code !== "upstream") throw error;
         failure ??= error;
         continue;
       }
-      if (loaded.answer.status !== 200) continue;
-      sources.push({ url: leaf.url.href, from: loaded.from });
+      if (loaded?.answer.status !== 200) continue;
       const certs = [pemOrDer(loaded.answer.body)];
       const chain = chains.find((candidate) => candidate.product === leaf.product);
-      if (chain) {
-        const pem = await chainOf(chain);
-        if (pem === undefined) throw new CollateralError("not_found", `AMD has no ${leaf.product} certificate chain`);
-        certs.push(pem);
+      const issuer = chain && await chainOf(chain);
+      if (chain && !issuer) {
+        if (cooldown) continue;
+        throw new CollateralError("not_found", `AMD has no ${leaf.product} certificate chain`);
+      }
+      sources.push({ url: leaf.url.href, from: loaded.from });
+      if (issuer) {
+        sources.push(issuer.source);
+        certs.push(issuer.pem);
       }
       return { collateral: { snp_certs: certs }, alternatives: [] };
     }
-    throw failure ?? new CollateralError("not_found", "AMD has no VCEK certificate for this report's chip and TCB");
+    throw cooldown ?? failure ?? new CollateralError("not_found", "AMD has no VCEK certificate for this report's chip and TCB");
   }
 
   return {
+    /** The original signed bytes for one public, strictly allowlisted vendor URL. */
+    async raw(value) {
+      const target = rawTarget(value);
+      if (!target) throw new CollateralError("not_allowed", "expected an allowlisted vendor collateral URL");
+      const vendor = VENDORS.get(target.url.hostname).vendor;
+      target.ttl = Math.min(target.ttl, ttl[vendor]);
+      const { answer } = await load(target.url, target);
+      if (answer.status !== 200) throw new CollateralError("not_found", "no such vendor collateral");
+      // A write or a joined flight can finish after Intel's deadline, even on a fresh fetch.
+      const atMs = nowMs();
+      if (!(atMs < answer.hardDeadlineMs)) throw new CollateralError("upstream", "Intel collateral reached nextUpdate");
+      const left = Math.floor(answer.expires - atMs / 1000);
+      return { body: answer.body, headers: answer.headers, cacheControl: left > 0 ? `public, max-age=${left}` : "no-store" };
+    },
+
     /**
      * Fetch what the engine listed in a verdict's `error.needs` (or an inspection's `needs`).
      * Every address is checked before the first request is sent.
      *
      * `alternatives` is only filled when a report's VCEK came without AMD's chain and the
      * report does not name its processor: one collateral per further product to try.
+     * `cooldownError` means the candidate list is incomplete if none of the chains verify.
      *
      * @param {unknown} needs
-     * @returns {Promise<{ collateral: Collateral, sources: Source[], alternatives: Collateral[] }>}
+     * @returns {Promise<{ collateral: Collateral, sources: Source[], alternatives: Collateral[], cooldownError?: CollateralError }>}
      */
     async forNeeds(needs) {
       if (!Array.isArray(needs) || needs.some((need) => !isObject(need))) throw new CollateralError("malformed", "needs must be the list the engine gave");
@@ -549,17 +652,14 @@ export function createCollateralSource(options) {
       const sources = [];
       /** @type {Collateral} */
       const collateral = {};
-      /** @type {Collateral[]} */
-      let alternatives = [];
       const intelNeed = needs.find((need) => need.kind === "intel-pcs-tdx");
       if (intelNeed) collateral.tdx = await intel(intelNeed, sources);
       const amdNeeds = needs.filter((need) => need.kind === "amd-kds-vcek" || need.kind === "amd-kds-chain");
       if (amdNeeds.length > 0) {
         const found = await amd(amdNeeds, sources);
-        collateral.snp_certs = found.collateral.snp_certs;
-        alternatives = found.alternatives;
+        return { ...found, collateral: { ...collateral, ...found.collateral }, sources };
       }
-      return { collateral, sources, alternatives };
+      return { collateral, sources, alternatives: [] };
     },
 
     /** Counters since this source was made. `upstream_requests` counts the requests sent, per host. */

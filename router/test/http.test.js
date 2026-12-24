@@ -134,7 +134,7 @@ test("wrong method is 405 with Allow, unknown path is 404, all of it JSON", asyn
     ["/v1/verify", "GET", "POST, OPTIONS"],
     ["/v1/verify", "PUT", "POST, OPTIONS"],
     ["/v1/verify", "DELETE", "POST, OPTIONS"],
-    ["/v1/collateral", "GET", "POST, OPTIONS"],
+    ["/v1/collateral", "PUT", "GET, POST, OPTIONS"],
     ["/v1/providers", "POST", "GET, OPTIONS"],
     ["/v1/keys", "POST", "GET, OPTIONS"],
     ["/v1/stats", "DELETE", "GET, OPTIONS"],

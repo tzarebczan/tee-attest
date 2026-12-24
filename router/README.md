@@ -25,10 +25,8 @@ carry the time, a trust anchor or a provider registration: those are the operato
 the router is built. A body with `host`, `now`, `anchors` or `providers` is answered with 400,
 and the engine's own request schema is closed as well.
 
-A request cannot make the router fetch an address either. The router fetches only the URLs
-its own engine derived from the evidence, only over HTTPS, only on three hosts
-(`api.trustedservices.intel.com`, `certificates.trustedservices.intel.com`,
-`kdsintf.amd.com`) and only under the paths those services use. It follows no redirect.
+For POST, the engine derives vendor URLs from the evidence. Only the raw GET accepts a URL.
+Both use HTTPS and refuse redirects.
 
 ## Routes
 
@@ -36,6 +34,7 @@ its own engine derived from the evidence, only over HTTPS, only on three hosts
 |---|---|
 | `POST /v1/verify` | `{ request, receipt?: true }` → `{ verdict, collateral, receipt? }`. Collateral the request lacks is fetched and the evidence judged again |
 | `POST /v1/collateral` | `{ request: { provider, evidence } }` → `{ hardware, needs, collateral, sources, alternatives }`: what that evidence needs, fetched, so a page can verify locally. Verifies nothing |
+| `GET /v1/collateral?url=<encoded-vendor-url>` | Original vendor bytes, safe content type and Intel issuer-chain headers for local verification |
 | `GET /v1/providers` | `{ providers }`: the engine's registry, then the operator's own |
 | `GET /v1/keys` | `{ keys }`: the receipt keys as a JWKS (empty when receipts are off) |
 | `GET /v1/stats` | `{ collateral: { hits, misses, coalesced, rate_limited, … }, verdicts: { ok, … } }` |
@@ -55,10 +54,38 @@ from: `"request"` (the caller's own), `"fetched"` (a vendor was asked during thi
 | 500 | the router failed. The answer says nothing about why |
 
 Errors are `{ "error": { "code", "message" } }`. No answer repeats the request body, and none
-carries a stack trace. Every answer is `cache-control: no-store`.
+carries a stack trace. Only fresh raw collateral is publicly cacheable.
 
 A caller that sends its own collateral for a hardware kind gets a verdict on that collateral:
 the router does not complete or replace it.
+
+## Raw collateral
+
+```js
+const url = "https://kdsintf.amd.com/vcek/v1/Milan/crl";
+const response = await fetch(`https://attest.jiggytom.com/v1/collateral?${new URLSearchParams({ url })}`);
+if (!response.ok) throw new Error(`collateral HTTP ${response.status}`);
+const bytes = await response.arrayBuffer();
+```
+
+Supply exactly one `url`. The router accepts only these HTTPS targets and their endpoint-specific
+query fields. Credentials, ports, fragments, traversal, unknown or repeated parameters and all
+other targets return 400 before any vendor request.
+
+- `kdsintf.amd.com/vcek/v1/{Milan,Genoa,Bergamo,Siena,Turin}/` followed by `cert_chain`, `crl`
+  or a 16–128 digit hex chip ID with SPL values (0–255) from `fmcSPL`, `blSPL`, `teeSPL`,
+  `snpSPL` and `ucodeSPL`.
+- `api.trustedservices.intel.com/{sgx,tdx}/certification/v4/` for `tcb`, `qe/identity`,
+  `tdqe/identity` and, for SGX only, `pckcrl` and `pckcert`.
+- `certificates.trustedservices.intel.com` for the [listed SGX root and PCK CA files](src/raw.js).
+
+GET lowercases Intel hex query values and AMD chip IDs before lookup and fetch.
+It checks size (512 KiB maximum) and format on fetch and cache read. Verify signatures, validity and roots
+locally. Malformed upstream responses return 502. Raw entries use separate keys in the same
+store and share POST's host limits and stats. AMD certificates stay fresh for 24 hours, AMD
+CRLs for 5 minutes and Intel answers for up to an hour. On 429, cooldown or 5xx, the router
+can serve them with `no-store` for another 7 days, 1 hour or 24 hours respectively. Intel JSON
+never outlives its stated `nextUpdate`. Without a fallback, cooldown returns 503 with `Retry-After`.
 
 ## The collateral cache
 
@@ -75,14 +102,16 @@ const collateral = createCollateralSource({
 const { collateral: fetched, sources } = await collateral.forNeeds(verdict.error.needs);
 ```
 
-- **Cached by URL.** AMD certificates never change for a given URL and are kept for 30 days.
+- **Cached by URL.** For POST, AMD certificates never change for a given URL and are kept for 30 days.
   Intel's answers are kept for up to an hour. For TCB info and QE identity JSON, the cache
   also stops at `nextUpdate`. Binary CRLs use the hourly TTL. The engine checks expiry on
   every verification, including cache hits. A 404 is remembered for a minute.
-- **One upstream request per URL.** Concurrent callers that need the same URL share it. A stalled cache read or write times out within one second.
-- **Rate limits are obeyed.** A vendor's 429 or 503 starts a cooldown for that host (its
-  `Retry-After`, else 30 s, at most 10 min). Overlapping pauses keep the latest deadline. Until it ends the host is not contacted and
-  callers fail at once with `CollateralError` code `rate_limited` and `retryAfterSeconds`.
+- **One upstream request per URL.** Concurrent callers share the cache lookup, any refresh
+  and the cache write. A stalled cache read or write times out within one second.
+- **Host cooldowns.** A vendor's 429 or any 5xx response pauses requests to that host for
+  its `Retry-After` interval (default 30 s, capped at 10 min). Overlapping pauses keep the
+  latest deadline. During the pause, requests without a usable cache entry fail with
+  `CollateralError` code `rate_limited` and `retryAfterSeconds`.
 - **At most two requests at a time per host**, and a bounded queue behind them.
 - **The cache needs no trust.** Collateral is evidence: the engine checks every certificate,
   CRL and signed document against its pinned roots on every call. A poisoned cache entry can
@@ -189,6 +218,6 @@ needs Node 22.19 or later). The live test is the only one that uses the network.
 
 ## Not done
 
-- AMD's revocation list for the ASK/ASVK is not fetched (the engine does not check it).
+- The engine does not check AMD's revocation list for the ASK/ASVK. Raw GET can supply the VCEK CRL.
 - A VLEK certificate cannot be fetched (AMD does not publish it): send it with the evidence.
 - `HEAD` is not offered, and the content type of a POST body is not checked.

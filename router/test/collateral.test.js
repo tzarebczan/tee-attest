@@ -161,6 +161,52 @@ test("AMD: the candidates are asked in order until one has the certificate; a 40
   assert.equal(none.requests.length, 6);
 });
 
+test("AMD: a Milan 500 still allows a cached Genoa VCEK and chain", async () => {
+  const vendors = fakeVendors();
+  vendors.answers.set(urls.vcek.Genoa, () => new Response("Genoa VCEK"));
+  vendors.answers.set(urls.vcek.Milan, () => new Response(null, { status: 500 }));
+  const source = createCollateralSource({ fetch: vendors.fetch, now: clockAt(MILAN_NOW) });
+  const genoa = await source.forNeeds(milanNeeds.filter((need) => need.product === "Genoa"));
+  vendors.requests.length = 0;
+
+  const result = await source.forNeeds(milanNeeds);
+  assert.deepEqual(result.collateral, genoa.collateral);
+  assert.deepEqual(result.sources, [
+    { url: urls.vcek.Genoa, from: "cache" },
+    { url: urls.chain.Genoa, from: "cache" },
+  ]);
+  assert.deepEqual(vendors.requests, [urls.vcek.Milan]);
+});
+
+test("AMD: a Milan 500 keeps its cooldown error when no cached candidate is usable", async () => {
+  const vendors = fakeVendors();
+  vendors.answers.set(urls.vcek.Milan, () => new Response(null, { status: 500, headers: { "retry-after": "42" } }));
+  const source = createCollateralSource({ fetch: vendors.fetch, now: clockAt(MILAN_NOW) });
+  await assert.rejects(source.forNeeds(milanNeeds), { code: "rate_limited", status: 500, retryAfterSeconds: 42 });
+  assert.deepEqual(vendors.requests, [urls.vcek.Milan]);
+});
+
+test("AMD: ten callers during cooldown share one cache read per candidate chain", async () => {
+  const vendors = fakeVendors();
+  const needs = vector("snp.json", "real-milan-chain-missing").expect.needs;
+  const store = mapStore();
+  const reads = [];
+  store.get = (key) => {
+    reads.push(key);
+    return store.entries.get(key);
+  };
+  const source = createCollateralSource({ fetch: vendors.fetch, now: clockAt(MILAN_NOW), store });
+  await source.forNeeds(needs.filter((need) => need.product === "Genoa"));
+  vendors.answers.set(urls.chain.Milan, () => new Response(null, { status: 500 }));
+  await assert.rejects(source.forNeeds(needs.filter((need) => need.product === "Milan")), { code: "rate_limited" });
+  reads.length = 0;
+
+  const results = await Promise.all(Array.from({ length: 10 }, () => source.forNeeds(needs)));
+  assert.deepEqual(reads, [urls.chain.Milan, urls.chain.Genoa, urls.chain.Turin]);
+  for (const result of results) assert.deepEqual(result.sources, [{ url: urls.chain.Genoa, from: "cache" }]);
+  assert.deepEqual(vendors.requests, [urls.chain.Genoa, urls.chain.Milan]);
+});
+
 test("AMD: when only the chain is missing and the report names no product, every chain is a candidate", async () => {
   const vendors = fakeVendors();
   const source = createCollateralSource({ fetch: vendors.fetch, now: clockAt(MILAN_NOW) });
@@ -264,8 +310,8 @@ test("a full queue is refused at once instead of growing", async () => {
   assert.deepEqual((await Promise.all(results)).sort(), ["busy", "busy", "not_found", "not_found", "not_found"]);
 });
 
-test("after a 429 the host is left alone until Retry-After has passed", async () => {
-  for (const status of [429, 503]) {
+test("after a 429 or 5xx the host is left alone until Retry-After has passed", async () => {
+  for (const status of [429, 500, 503, 599]) {
     const vendors = fakeVendors();
     const good = vendors.answers.get(urls.vcek.Milan);
     vendors.answers.set(urls.vcek.Milan, () => new Response("slow down", { status, headers: { "retry-after": "30" } }));
@@ -320,7 +366,7 @@ test("a vendor that cannot be reached or answers with an error is an error that 
   });
   await assert.rejects(down.forNeeds(tdxNeeds), { code: "upstream", retryable: true });
   const vendors = fakeVendors();
-  vendors.answers.set(urls.intel.qe_identity, () => new Response("oops", { status: 500 }));
+  vendors.answers.set(urls.intel.qe_identity, () => new Response("oops", { status: 400 }));
   const source = createCollateralSource({ fetch: vendors.fetch, now: clockAt(TDX_NOW) });
   await assert.rejects(source.forNeeds(tdxNeeds), { code: "upstream" });
   // The error was not cached: the next call asks again.

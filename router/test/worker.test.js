@@ -5,14 +5,16 @@
 // date): the genuine Milan report verifies while AMD's certificate for it is valid.
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, relative, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Engine } from "@tzarebczan/tee-attest-wasm";
 import { generateReceiptKey, verifyReceipt } from "../src/index.js";
 import { fakeVendors, milan, urls, vector } from "./helpers.js";
+import { checkBytes, checkCold, checkRejected, crl, rawPath, rawVendors, targets } from "./raw-cases.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = realpathSync(resolve(here, "../.."));
@@ -63,7 +65,13 @@ let key;
 before(async () => {
   if (skip) return;
   key = await generateReceiptKey();
-  mf = new Miniflare({
+  mf = worker(vendors);
+  await mf.ready;
+});
+
+function worker(vendors, resourcePersistencePath) {
+  return new Miniflare({
+    resourcePersistencePath,
     workers: [
       {
         config: {
@@ -90,8 +98,7 @@ before(async () => {
       },
     ],
   });
-  await mf.ready;
-});
+}
 
 after(async () => {
   await mf?.dispose();
@@ -180,4 +187,53 @@ test("workerd: requests at the same time share one upstream request across reque
   for (const answer of answers) assert.equal(typeof answer.collateral?.tdx?.tcb_info, "string", JSON.stringify(answer).slice(0, 300));
   assert.equal(vendors.requests.length - before, 4);
   for (const url of Object.values(urls.intel)) assert.equal(vendors.count(url), 1, url);
+});
+
+test("workerd: raw GET rejects invalid targets, coalesces 50 calls and retains bytes and issuer chains across a KV restart", { skip }, async (t) => {
+  const dir = mkdtempSync(resolve(tmpdir(), "router-kv-"));
+  const upstream = rawVendors();
+  let runtime = worker(upstream, dir);
+  t.after(async () => {
+    await runtime.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const get = (path) => runtime.dispatchFetch("https://router.example" + path);
+  const origin = "https://app.example";
+  await checkRejected(get, upstream);
+  await checkCold(get, upstream, origin);
+  const counts = (await (await get("/v1/stats")).json()).collateral;
+  assert.ok(counts.coalesced > 0);
+  assert.equal(counts.misses, targets.length);
+  await runtime.dispose();
+  runtime = worker(upstream, dir);
+  for (const url of targets) await checkBytes(await get(rawPath(url)), upstream.answers.get(url)(), origin);
+  assert.equal(upstream.requests.length, targets.length);
+  assert.equal((await (await get("/v1/stats")).json()).collateral.hits, targets.length);
+
+  const kv = await runtime.getKVNamespace("COLLATERAL");
+  const poison = urls.chain.Genoa;
+  upstream.answers.set(poison, () => new Response("<html>not collateral</html>"));
+  for (let i = 0; i < 2; i++) assert.equal((await get(rawPath(poison))).status, 502);
+  assert.equal(upstream.count(poison), 2);
+  const { keys } = await kv.list();
+  assert.equal(keys.length, targets.length);
+
+  // Age the CRL in KV without sleeping through the five-minute fresh window.
+  const good = upstream.answers.get(crl);
+  const body = Buffer.from(await good().arrayBuffer()).toString("base64");
+  for (const { name } of keys) {
+    const entry = JSON.parse(await kv.get(name));
+    if (entry.body === body) await kv.put(name, JSON.stringify({ ...entry, expires: Math.floor(Date.now() / 1000) - 1 }));
+  }
+  upstream.answers.set(crl, () => new Response(null, { status: 429, headers: { "retry-after": "120" } }));
+  for (let i = 0; i < 2; i++) {
+    const response = await get(rawPath(crl));
+    await checkBytes(response, good(), origin);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  }
+  const limited = await get(rawPath(urls.chain.Turin));
+  assert.equal(limited.status, 503);
+  assert.ok(Number(limited.headers.get("retry-after")) > 0);
+  assert.equal(upstream.count(crl), 2);
+  assert.equal(upstream.count(urls.chain.Turin), 0);
 });

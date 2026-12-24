@@ -677,30 +677,39 @@ runtime (workerd).
 |---|---|
 | `POST /v1/verify` | `{ request, receipt? }` → `{ verdict, collateral, receipt? }`. Missing collateral is fetched through the cache and the evidence judged again. `collateral` says where it came from: `request`, `fetched`, `cache` or `none` |
 | `POST /v1/collateral` | `{ request: { provider, evidence } }` → the collateral that evidence needs, so a browser can verify locally without talking to Intel or AMD. Verifies nothing |
+| `GET /v1/collateral?url=<encoded-vendor-url>` | the original bytes and Intel issuer-chain headers of one allowlisted vendor document for local verification |
 | `GET /v1/providers` | the registry |
 | `GET /v1/keys` | the receipt keys (JWKS) |
 | `GET /v1/stats` | counters: cache hits and misses, shared requests, cooldowns, verdicts by result |
 | `GET /healthz` | the engine's version |
 
 A verdict is answered with 200 whatever it says, a rejection included: the caller reads
-`verdict.ok`. Only `verifier_unavailable` is a 503, with `Retry-After`. A body over 2 MiB is
+`verdict.ok`. For POST, only `verifier_unavailable` is a 503, with `Retry-After`. A body over 2 MiB is
 refused with 413.
 
-The router caches vendor answers by URL. AMD certificates stay cached for 30 days and Intel's
+The router caches vendor answers by URL. For POST, AMD certificates stay cached for 30 days and Intel's
 answers for up to an hour. TCB info and QE identity JSON are also capped
 at their `nextUpdate`. Binary CRLs use the hourly TTL. The engine checks expiration on
-every verification, including cache hits. Concurrent requests for the same URL share one
-upstream request. Cache reads and writes time out within one second. An abandoned request
-can only be joined until its deadline. A vendor's 429 or 503 starts or extends a cooldown
-during which that host is not contacted (callers get 503 and `Retry-After`), and upstream
-concurrency per host is capped. A fleet behind one router asks AMD for a given VCEK once.
+every verification, including cache hits. Concurrent requests for the same canonical URL
+share one cache lookup, upstream refresh and cache write. Cache reads and writes time out
+within one second. An abandoned request can only be joined until its deadline. A vendor's
+429 or any 5xx response starts or extends a cooldown during which that host is not contacted.
+Callers without a usable cached answer get 503 and `Retry-After`. Upstream concurrency per
+host is capped. A fleet behind one router asks AMD for a given VCEK once.
 Because collateral is evidence (§4.4), the cache needs no trust: a poisoned entry can only
 cause a rejection. The single flight and the limits live in one process or one Worker isolate;
 the cache itself can be shared (a KV namespace on Workers).
 
-The router only fetches the URLs its own engine derived from the evidence, only over HTTPS,
-only on the three vendor hosts, and follows no redirect. A request cannot name a URL, the time
-or a trust anchor. It has no authentication and no request rate limit of its own.
+POST fetches only URLs the engine derives from evidence. Raw GET accepts exactly one `url`
+from the [router allowlist](../router/README.md#raw-collateral) for AMD VCEK certificates,
+chains and CRLs, Intel PCS v4 and Intel SGX CA files. Invalid targets return 400 before any
+fetch. GET lowercases Intel hex query values and AMD chip IDs before caching or fetching.
+It checks framing and size and leaves signature verification to the caller. During cooldown,
+GET may serve stale answers within the [documented limits](../router/README.md#raw-collateral)
+with `Cache-Control: no-store`. Intel JSON must still be before `nextUpdate` when returned,
+including after a cache write. Both methods use HTTPS on the three
+vendor hosts, follow no redirects and share host cooldowns. A request cannot supply the time
+or a trust anchor. The router has no authentication or request rate limit of its own.
 
 ### 10.6 Signed receipts
 
@@ -763,7 +772,7 @@ Holds by construction and is tested:
 
 Not checked, written down rather than hidden:
 
-- **AMD revocation.** AMD's CRL for the ASK/ASVK is not fetched or checked.
+- **AMD revocation.** The engine does not check AMD's CRL for the ASK/ASVK. Raw GET can supply the VCEK CRL.
 - **TDX TCB statuses other than `UpToDate`** are exercised only through policy: every vector's
   platform is up to date. A debug TD and the dstack cases are covered by quotes signed under a
   chain shaped like Intel's and a host that pins it (§12); under Intel's own root only
