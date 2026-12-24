@@ -28,7 +28,7 @@ export function dcapVerifier(options = {}) {
             const key = `${toHex(bytes.subarray(0, 8))}:${sha256Hex(quote.rawCertChain())}`; // header (version, TEE type) + platform
             let hit = cache.get(key);
             if (!hit || Date.now() - hit.at > ttl) {
-                hit = { at: Date.now(), collateral: dcap.getCollateral(pccsUrl, bytes) };
+                hit = { at: Date.now(), collateral: options.getCollateral ? options.getCollateral(quoteHex) : dcap.getCollateral(pccsUrl, bytes) };
                 const mine = hit;
                 hit.collateral.catch(() => {
                     if (cache.get(key) === mine)
@@ -41,6 +41,8 @@ export function dcapVerifier(options = {}) {
             verified = dcap.verify(bytes, collateral, Math.floor(Date.now() / 1000));
         }
         catch (cause) {
+            if (cause instanceof TeeError)
+                throw cause;
             const message = String(cause?.message ?? cause);
             if (looksLikeNetwork(message))
                 throw new TeeError("verifier_unavailable", `Intel collateral unavailable: ${message}`, { retryable: true, cause });

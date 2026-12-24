@@ -4,7 +4,7 @@
 // It decides nothing: every check runs in the engine, the same for every provider. A provider
 // can also be registered by the host as data, with no code: a descriptor names the hardware
 // it attests with and the report-data rule it uses.
-import { resolveBinding } from "./bindings.js";
+import { resolveBinding, validateHardware } from "./bindings.js";
 import { binary, certificates, hexDecode } from "./encoding.js";
 import { HARDWARE_KINDS } from "./hardware.js";
 import { JsonError, asString, field, isObject, parseJson } from "./json.js";
@@ -365,7 +365,9 @@ export function validateHost(host) {
         }
         if (descriptor.dstack && descriptor.hardware.some((kind) => kind !== "tdx"))
             throw VerifyError.unsupported(`provider ${shown}: a dstack workload needs TDX only`);
-        resolveBinding(descriptor.binding, CUSTOM_OFFERED, id);
+        const binding = resolveBinding(descriptor.binding, CUSTOM_OFFERED, id);
+        for (const hardware of descriptor.hardware)
+            validateHardware(binding, hardware);
     }
 }
 /** Every provider this engine can verify: the built-in ones, then the host's. */

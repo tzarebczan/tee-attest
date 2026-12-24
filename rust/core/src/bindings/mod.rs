@@ -204,8 +204,7 @@ impl Binding {
         }
     }
 
-    /// Refuse a rule the hardware cannot carry, and expectations the rule would not check.
-    pub fn validate(&self, expected: &Expected, hardware: &str) -> Result<(), VerifyError> {
+    pub(crate) fn validate_hardware(&self, hardware: &str) -> Result<(), VerifyError> {
         let nitro = hardware == "nitro";
         match self {
             Binding::Raw if nitro => return Err(VerifyError::unsupported("Nitro documents use the fields binding, not raw")),
@@ -215,6 +214,12 @@ impl Binding {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Refuse a rule the hardware cannot carry, and expectations the rule would not check.
+    pub fn validate(&self, expected: &Expected, hardware: &str) -> Result<(), VerifyError> {
+        self.validate_hardware(hardware)?;
         let reads = self.reads();
         if let Some(unused) = expected.present().into_iter().find(|name| !reads.contains(name)) {
             return Err(VerifyError::unsupported(format!(

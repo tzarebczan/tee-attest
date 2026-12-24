@@ -43,10 +43,10 @@ export class Attestor {
         }
     }
     /** Verify now, with a fresh nonce. Resolves only when the gateway (if any) and at least one model enclave pass. Every attempt emits one receipt. */
-    async attest(provider, model) {
+    async attest(provider, model, { signal } = {}) {
         const nonce = freshNonce();
         try {
-            return await this.#attest(provider, model, nonce);
+            return await this.#attest(provider, model, nonce, signal);
         }
         catch (error) {
             if (!(error instanceof AttestationRejected)) {
@@ -59,8 +59,20 @@ export class Attestor {
             throw error;
         }
     }
-    async #attest(provider, model, nonce) {
-        const evidence = await provider.fetchEvidence(model, nonce, this.#fetch);
+    async #attest(provider, model, nonce, signal) {
+        const checkCancelled = () => {
+            if (signal?.aborted)
+                throw new TeeError("network_error", "attestation cancelled", { retryable: true, cause: signal.reason });
+        };
+        checkCancelled();
+        const fetchEvidence = signal
+            ? (input, init) => {
+                const other = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+                return this.#fetch(input, { ...init, signal: other ? AbortSignal.any([signal, other]) : signal });
+            }
+            : this.#fetch;
+        const evidence = await provider.fetchEvidence(model, nonce, fetchEvidence);
+        checkCancelled();
         const verify = (role, raw) => verifyEnclave(raw, { role, nonce, ...(role === "gateway" && this.#observeTls && provider.gatewayTlsHost ? { tlsHost: provider.gatewayTlsHost } : {}) }, this.verifiers, this.policy);
         const [gateway, models] = await Promise.all([
             evidence.gateway ? verify("gateway", evidence.gateway) : Promise.resolve(undefined),
@@ -70,6 +82,7 @@ export class Attestor {
         const passing = all.filter((e) => e.ok);
         // Read, judge and (on acceptance) write the pins as one step.
         return withPinLock(this.#pins, async () => {
+            checkCancelled();
             const judgement = await judgeMeasurements(this.#measurements, this.#pins, provider.id, model, passing);
             const judged = new Map(passing.map((e, i) => [e, judgement.verdicts[i]]));
             const withMeasurements = (e) => {
@@ -97,6 +110,7 @@ export class Attestor {
                 this.receipt({ kind: "attestation", at, ok, provider: provider.id, model, nonce, failures, report });
                 throw new AttestationRejected(provider.id, model, failures, report, changed ? "measurements_changed" : "attestation_rejected");
             }
+            checkCancelled();
             await judgement.commit();
             this.receipt({ kind: "attestation", at, ok, provider: provider.id, model, nonce, failures: [], report });
             return deepFreeze({ ...summary, verifiedAt: at, trusted });

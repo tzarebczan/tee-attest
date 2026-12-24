@@ -134,12 +134,16 @@ function reads(binding: Binding): string[] {
   }
 }
 
-/** Refuse a rule the hardware cannot carry, and expectations the rule would not check. */
-export function validateBinding(binding: Binding, expected: Expected, hardware: string): void {
+export function validateHardware(binding: Binding, hardware: string): void {
   const nitro = hardware === "nitro";
   if (binding.kind === "raw" && nitro) throw VerifyError.unsupported("Nitro documents use the fields binding, not raw");
   if (binding.kind === "fields" && !nitro) throw VerifyError.unsupported("the fields binding is for Nitro documents");
   if (binding.kind === "dstack-signer" && hardware !== "tdx") throw VerifyError.unsupported("the dstack signer binding needs a TDX quote");
+}
+
+/** Refuse a rule the hardware cannot carry, and expectations the rule would not check. */
+export function validateBinding(binding: Binding, expected: Expected, hardware: string): void {
+  validateHardware(binding, hardware);
   const read = reads(binding);
   const unused = (Object.keys(EXPECTED_BOUNDS) as ExpectedName[]).find((name) => expected[name] !== undefined && !read.includes(name));
   if (unused) throw VerifyError.unsupported(`expect.${unused} is not checked by the ${bindingName(binding)} binding of this request; remove it or choose a binding that reads it`);

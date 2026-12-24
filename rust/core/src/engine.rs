@@ -99,8 +99,8 @@ fn judge(adapter: &dyn ProviderAdapter, request: &Request, host: &Host) -> Resul
                 vec![Check { name: CheckName::Quote, ok: false, optional: false, detail: format!("{}: {why}", vendor(&kind)) }];
             return Ok(verdict);
         }
-        Err(HardwareError::Unavailable { message, needs }) => return Err(VerifyError::unavailable(message, needs)),
-        Err(HardwareError::Malformed(why)) => return Err(VerifyError::malformed(why)),
+        Err(HardwareError::Unavailable { message, needs }) => return Ok(verdict.with_error(VerifyError::unavailable(message, needs))),
+        Err(HardwareError::Malformed(why)) => return Ok(verdict.with_error(VerifyError::malformed(why))),
     };
     if facts.custom_anchors {
         verdict.trust_anchors = "custom";

@@ -39,12 +39,17 @@ async function build(env) {
 }
 
 /** Built on the first request: a Worker has its bindings only then. One per isolate. */
-let router;
+let routerPromise;
 
 export default {
   async fetch(request, env) {
+    let router;
     try {
-      router ??= await build(env);
+      routerPromise ??= build(env).catch((error) => {
+        routerPromise = undefined;
+        throw error;
+      });
+      router = await routerPromise;
     } catch (error) {
       console.error("tee-attest-router: bad configuration:", error?.message ?? error);
       return new Response(JSON.stringify({ error: { code: "internal_error", message: "the router is not configured" } }), {

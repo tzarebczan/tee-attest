@@ -271,12 +271,15 @@ export function createCollateralSource(options) {
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   const ttl = { ...DEFAULT_TTL, ...options.ttl };
   const limits = { ...DEFAULT_LIMITS, ...options.limits };
-  const acquire = createLimiter(limits.perHost, limits.maxQueue, limits.timeoutMs + 5000);
+  const leaseMs = limits.timeoutMs + 5000;
+  const acquire = createLimiter(limits.perHost, limits.maxQueue, leaseMs);
+  // A slow store costs a cache miss, never the vendor answer or an unbounded wait.
+  const cacheOperation = (work) => withDeadline(work, Math.min(1000, limits.timeoutMs), () => new Error("cache timeout"));
 
   const counters = { hits: 0, misses: 0, coalesced: 0, rate_limited: 0, cooldown_fast_fails: 0, upstream_errors: 0, store_errors: 0 };
   /** @type {Record<string, number>} */
   const upstreamRequests = Object.fromEntries(VENDOR_HOSTS.map((host) => [host, 0]));
-  /** @type {Map<string, Promise<{ status: number, headers: Record<string, string>, body: Uint8Array }>>} */
+  /** @type {Map<string, { expiresAt: number, promise: ReturnType<typeof fromUpstream> }>} */
   const inflight = new Map();
   /** @type {Map<string, number>} */
   const coolingUntil = new Map();
@@ -291,7 +294,7 @@ export function createCollateralSource(options) {
   async function read(key) {
     let record;
     try {
-      const stored = await store.get(key);
+      const stored = await cacheOperation(store.get(key));
       if (typeof stored !== "string") return undefined;
       record = JSON.parse(stored);
       // An entry that is not ours, or is past its time, is the same as no entry.
@@ -310,7 +313,7 @@ export function createCollateralSource(options) {
     if (!(seconds > 0)) return;
     const record = { v: 1, status: answer.status, headers: answer.headers, body: toBase64(answer.body), expires: now() + Math.floor(seconds) };
     try {
-      await store.set(key, JSON.stringify(record), Math.floor(seconds));
+      await cacheOperation(store.set(key, JSON.stringify(record), Math.floor(seconds)));
     } catch {
       // A store that cannot write costs a fetch next time, not this answer.
       counters.store_errors++;
@@ -348,11 +351,13 @@ export function createCollateralSource(options) {
       }
       const status = response.status;
       if (status === 429 || status === 503) {
-        const seconds = pauseSeconds(response.headers.get("retry-after"), now(), limits);
-        coolingUntil.set(host, now() + seconds);
+        const at = now();
+        const until = at + pauseSeconds(response.headers.get("retry-after"), at, limits);
+        coolingUntil.set(host, Math.max(coolingUntil.get(host) ?? 0, until));
         counters.rate_limited++;
         await response.body?.cancel().catch(() => {});
-        throw new CollateralError("rate_limited", `${host} answered HTTP ${status} and asked for a pause of ${seconds} s`, { retryAfterSeconds: seconds, host });
+        const seconds = Math.max(0, Math.ceil(coolingUntil.get(host) - now()));
+        throw new CollateralError("rate_limited", `${host} answered HTTP ${status}, cooling down for ${seconds} s`, { retryAfterSeconds: seconds, host });
       }
       if (status === 404) {
         await response.body?.cancel().catch(() => {});
@@ -389,24 +394,37 @@ export function createCollateralSource(options) {
   /** One vendor answer, from the cache, from a request already under way, or from the vendor. */
   async function load(url) {
     const key = url.href;
-    const join = async (flight) => {
+    const late = () => new CollateralError("upstream", `gave up waiting for ${url.hostname}`, { host: url.hostname });
+    // A cancelled Worker's timers and finally may never run. Check the lease here too.
+    const join = () => {
+      const entry = inflight.get(key);
+      if (!entry) return;
+      const left = entry.expiresAt - Date.now();
+      if (left <= 0) {
+        inflight.delete(key);
+        return;
+      }
       counters.coalesced++;
-      // The request belongs to another caller. If that caller is cancelled it may never settle.
-      const late = () => new CollateralError("upstream", `gave up waiting for ${url.hostname}`, { host: url.hostname });
-      return { answer: await withDeadline(flight, limits.timeoutMs + 5000, late), from: /** @type {const} */ ("upstream") };
+      return withDeadline(entry.promise, left, late);
     };
-    if (inflight.has(key)) return join(inflight.get(key));
+    let pending = join();
+    if (pending) return { answer: await pending, from: /** @type {const} */ ("upstream") };
     const cached = await read(key);
     if (cached) {
       counters.hits++;
       return { answer: cached, from: /** @type {const} */ ("cache") };
     }
     // Asked again: another caller may have started the request while the cache was read.
-    if (inflight.has(key)) return join(inflight.get(key));
-    counters.misses++;
-    const flight = fromUpstream(url).finally(() => inflight.delete(key));
-    inflight.set(key, flight);
-    return { answer: await flight, from: /** @type {const} */ ("upstream") };
+    pending = join();
+    if (!pending) {
+      counters.misses++;
+      const entry = { expiresAt: Date.now() + leaseMs, promise: withDeadline(fromUpstream(url), leaseMs, late) };
+      inflight.set(key, entry);
+      pending = entry.promise.finally(() => {
+        if (inflight.get(key) === entry) inflight.delete(key);
+      });
+    }
+    return { answer: await pending, from: /** @type {const} */ ("upstream") };
   }
 
   async function intel(need, sources) {

@@ -112,8 +112,7 @@ function reads(binding) {
             return binding.signer.gateway ? ["nonce", "tls_spki_sha256"] : ["nonce"];
     }
 }
-/** Refuse a rule the hardware cannot carry, and expectations the rule would not check. */
-export function validateBinding(binding, expected, hardware) {
+export function validateHardware(binding, hardware) {
     const nitro = hardware === "nitro";
     if (binding.kind === "raw" && nitro)
         throw VerifyError.unsupported("Nitro documents use the fields binding, not raw");
@@ -121,6 +120,10 @@ export function validateBinding(binding, expected, hardware) {
         throw VerifyError.unsupported("the fields binding is for Nitro documents");
     if (binding.kind === "dstack-signer" && hardware !== "tdx")
         throw VerifyError.unsupported("the dstack signer binding needs a TDX quote");
+}
+/** Refuse a rule the hardware cannot carry, and expectations the rule would not check. */
+export function validateBinding(binding, expected, hardware) {
+    validateHardware(binding, hardware);
     const read = reads(binding);
     const unused = Object.keys(EXPECTED_BOUNDS).find((name) => expected[name] !== undefined && !read.includes(name));
     if (unused)

@@ -5,7 +5,7 @@
 // can also be registered by the host as data, with no code: a descriptor names the hardware
 // it attests with and the report-data rule it uses.
 
-import { type Binding, type DstackSigner, resolveBinding } from "./bindings.ts";
+import { type Binding, type DstackSigner, resolveBinding, validateHardware } from "./bindings.ts";
 import { binary, certificates, hexDecode } from "./encoding.ts";
 import { HARDWARE_KINDS, type HardwareEvidence, type HardwareKind } from "./hardware.ts";
 import { type Json, JsonError, asString, field, isObject, parseJson } from "./json.ts";
@@ -426,7 +426,8 @@ export function validateHost(host: Host): void {
       throw VerifyError.unsupported(`provider ${shown}: hardware must name some of ${HARDWARE_KINDS.join(", ")}`);
     }
     if (descriptor.dstack && descriptor.hardware.some((kind) => kind !== "tdx")) throw VerifyError.unsupported(`provider ${shown}: a dstack workload needs TDX only`);
-    resolveBinding(descriptor.binding, CUSTOM_OFFERED, id);
+    const binding = resolveBinding(descriptor.binding, CUSTOM_OFFERED, id);
+    for (const hardware of descriptor.hardware) validateHardware(binding, hardware);
   }
 }
 

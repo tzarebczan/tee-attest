@@ -87,6 +87,15 @@ test("a caller's own collateral is judged as it is: the router does not replace 
   assert.deepEqual(vendors.requests, []);
 });
 
+test("a partial Milan chain is completed and verified without refetching the VCEK", async () => {
+  const { request } = vector("snp.json", "real-milan-vcek-partial-chain");
+  const { router, vendors } = routerAt(MILAN_NOW);
+  const answer = await call(router, "/v1/verify", { request });
+  assert.equal(answer.body.verdict.ok, true);
+  assert.equal(answer.body.collateral, "fetched");
+  assert.deepEqual(vendors.requests, [urls.chain.Milan, urls.chain.Genoa, urls.chain.Turin]);
+});
+
 test("a VCEK that came with the evidence: only the chain is fetched, and the right one is found", async () => {
   const chainMissing = vector("snp.json", "real-milan-chain-missing");
   const { router, vendors } = routerAt(MILAN_NOW);

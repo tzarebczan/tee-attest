@@ -3,6 +3,7 @@
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { addAbortSignal } from "node:stream";
 import tls from "node:tls";
 import { TeeError } from "./errors.ts";
 import type { Pin, PinStore } from "./pins.ts";
@@ -10,7 +11,7 @@ import type { Pin, PinStore } from "./pins.ts";
 export const spkiSha256 = (spkiDer: Uint8Array): string => createHash("sha256").update(spkiDer).digest("hex");
 
 /** SHA-256 of the SPKI a host presents on port 443. */
-export function tlsSpki(host: string, port = 443): Promise<string> {
+export function tlsSpki(host: string, port = 443, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     const socket = tls.connect(port, host, { servername: host }, () => {
       const certificate = socket.getPeerX509Certificate();
@@ -18,6 +19,7 @@ export function tlsSpki(host: string, port = 443): Promise<string> {
       if (!certificate) reject(new TeeError("verifier_unavailable", `no certificate from ${host}`, { retryable: true }));
       else resolve(spkiSha256(certificate.publicKey.export({ type: "spki", format: "der" })));
     });
+    if (signal) addAbortSignal(signal, socket);
     socket.setTimeout(15_000, () => socket.destroy(new Error("timed out")));
     socket.on("error", (error) => reject(new TeeError("verifier_unavailable", `${host}: ${error.message}`, { retryable: true, cause: error })));
   });

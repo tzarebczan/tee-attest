@@ -30,6 +30,8 @@ export interface DcapOptions {
     pccsUrl?: string;
     /** Collateral is reused this long per platform (by PCK chain). Default 1h; 0 disables. */
     collateralTtlMs?: number;
+    /** Supply PCS collateral from a host fetcher. DCAP still verifies it under Intel's root. */
+    getCollateral?: (quoteHex: string) => Promise<unknown>;
 }
 /** Intel DCAP quote verification with Phala's pure-JS `dcap-qvl` (runs in Node and browsers). */
 export declare function dcapVerifier(options?: DcapOptions): Verifiers["tdxQuote"];

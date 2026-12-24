@@ -264,3 +264,38 @@ test("the live attestation client loads and turns a provider that cannot be reac
   assert.equal(JSON.stringify(result).includes("sk-test-key-that-goes-nowhere"), false);
   assert.ok(asked.length > 0, "the client asked the provider for evidence through the fetch it was given");
 });
+
+test("the live deadline aborts both outstanding NEAR evidence requests", { timeout: 3000 }, async () => {
+  const signals = [];
+  const attest = createLiveAttest({
+    fetch: async (_, { signal }) => {
+      signals.push(signal);
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+  });
+  const mcp = createMcpServer({ engine, attest, attestTimeoutMs: 100, apiKeys: { near: "test-only" } });
+  const result = await mcp.callTool("verify_provider", { provider: "near", model: "some/model" });
+  assert.equal(result.structuredContent.result, "network_error");
+  assert.equal(result.structuredContent.safe_to_send_secrets, false);
+  assert.equal(signals.length, 2);
+  assert.ok(signals.every((signal) => signal.aborted));
+});
+
+test("the live deadline also aborts Intel collateral fetches", { timeout: 3000 }, async (t) => {
+  const { vector } = await import("../../router/test/helpers.js");
+  const report = vector("providers.json", "near-gateway").request.evidence.report;
+  const pending = [];
+  t.mock.method(globalThis, "fetch", async (url, { signal }) => {
+    pending.push({ url, signal });
+    return new Promise((_, reject) => {
+      if (signal.aborted) reject(signal.reason);
+      else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  });
+  const attest = createLiveAttest({ fetch: async () => Response.json(report) });
+  const mcp = createMcpServer({ engine, attest, attestTimeoutMs: 200, apiKeys: { venice: "test-only" } });
+  const result = await mcp.callTool("verify_provider", { provider: "venice", model: "some/model" });
+  assert.equal(result.structuredContent.result, "network_error");
+  assert.ok(pending.length > 0);
+  assert.ok(pending.every(({ url, signal }) => new URL(url).hostname.endsWith(".intel.com") && signal.aborted));
+});

@@ -24,6 +24,7 @@ export function serveStdio(server, options = {}) {
   const output = options.output ?? process.stdout;
   const max = options.maxMessageBytes ?? 2 * 1024 * 1024;
   const maxInFlight = options.maxInFlight ?? 16;
+  if (!Number.isInteger(maxInFlight) || maxInFlight < 1) throw new RangeError("maxInFlight must be a positive integer");
   const session = {};
   let held = [];
   let size = 0;
@@ -31,14 +32,20 @@ export function serveStdio(server, options = {}) {
   let skipping = false;
   let running = 0;
   let ended = false;
+  let pending;
+  let blocked = false;
   let finish;
   const done = new Promise((resolve) => {
     finish = resolve;
   });
   const settle = () => {
-    if (ended && running === 0) finish();
+    if (ended && !pending && !blocked && running === 0) finish();
   };
   const stop = () => {
+    input.pause();
+    pending = undefined;
+    reset();
+    blocked = false;
     ended = true;
     settle();
   };
@@ -46,7 +53,14 @@ export function serveStdio(server, options = {}) {
   const send = (message) => {
     if (message === undefined || output.destroyed || output.writableEnded) return;
     // JSON.stringify writes no line break, so a message is always exactly one line.
-    output.write(`${JSON.stringify(message)}\n`);
+    if (!output.write(`${JSON.stringify(message)}\n`) && !blocked) {
+      blocked = true;
+      input.pause();
+      output.once("drain", () => {
+        blocked = false;
+        pump();
+      });
+    }
   };
 
   function take(line) {
@@ -59,15 +73,12 @@ export function serveStdio(server, options = {}) {
     }
     if (text === "") return;
     running += 1;
-    // A client that sends faster than it is answered waits in the pipe, not in memory.
-    if (running >= maxInFlight) input.pause();
     server
       .handleText(text, session)
       .then(send, (error) => options.onError?.(error))
       .finally(() => {
         running -= 1;
-        if (!ended && running < maxInFlight) input.resume();
-        settle();
+        pump();
       });
   }
 
@@ -77,44 +88,59 @@ export function serveStdio(server, options = {}) {
     size = 0;
   };
 
-  input.on("data", (chunk) => {
-    let start = 0;
-    for (let end = chunk.indexOf(NEWLINE, start); end !== -1; end = chunk.indexOf(NEWLINE, start)) {
-      const piece = chunk.subarray(start, end);
-      start = end + 1;
-      if (skipping) {
-        skipping = false;
-      } else if (size + piece.length > max) {
+  // pause() stops future chunks only. Keep the unread slice until both a handler
+  // and stdout have capacity, including when end arrives with a final partial line.
+  function pump() {
+    while (pending?.length && running < maxInFlight && !blocked) {
+      const end = pending.indexOf(NEWLINE);
+      const piece = end < 0 ? pending : pending.subarray(0, end);
+      pending = end < 0 ? undefined : pending.subarray(end + 1);
+      if (!skipping && size + piece.length > max) {
+        skipping = true;
+        reset();
         tooLarge();
-      } else {
-        take(held.length === 0 ? piece : Buffer.concat([...held, piece]));
       }
-      reset();
+      if (!skipping) {
+        if (end >= 0) take(held.length === 0 ? piece : Buffer.concat([...held, piece]));
+        else {
+          held.push(piece);
+          size += piece.length;
+        }
+      }
+      if (end >= 0) {
+        skipping = false;
+        reset();
+      }
     }
-    if (skipping) return;
-    const rest = chunk.subarray(start);
-    if (size + rest.length > max) {
-      skipping = true;
+    if (!pending?.length) pending = undefined;
+    if (blocked || running >= maxInFlight) {
+      input.pause();
+    } else if (ended) {
+      if (!skipping && size > 0) take(Buffer.concat(held));
       reset();
-      tooLarge();
-    } else if (rest.length > 0) {
-      held.push(rest);
-      size += rest.length;
+    } else {
+      input.resume();
     }
+    settle();
+  }
+
+  input.on("data", (chunk) => {
+    const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    pending = pending?.length ? Buffer.concat([pending, bytes]) : bytes;
+    pump();
   });
   input.on("end", () => {
-    if (!skipping && size > 0) take(Buffer.concat(held));
-    reset();
-    stop();
+    ended = true;
+    pump();
   });
   input.on("error", (error) => {
     options.onError?.(error);
     stop();
   });
   // The reader went away: there is nobody left to answer.
+  output.once("close", stop);
   output.on("error", (error) => {
     options.onError?.(error);
-    input.pause();
     stop();
   });
 

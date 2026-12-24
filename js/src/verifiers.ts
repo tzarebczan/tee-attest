@@ -49,6 +49,8 @@ export interface DcapOptions {
   pccsUrl?: string;
   /** Collateral is reused this long per platform (by PCK chain). Default 1h; 0 disables. */
   collateralTtlMs?: number;
+  /** Supply PCS collateral from a host fetcher. DCAP still verifies it under Intel's root. */
+  getCollateral?: (quoteHex: string) => Promise<unknown>;
 }
 
 /** Intel DCAP quote verification with Phala's pure-JS `dcap-qvl` (runs in Node and browsers). */
@@ -64,7 +66,7 @@ export function dcapVerifier(options: DcapOptions = {}): Verifiers["tdxQuote"] {
       const key = `${toHex(bytes.subarray(0, 8))}:${sha256Hex(quote.rawCertChain())}`; // header (version, TEE type) + platform
       let hit = cache.get(key);
       if (!hit || Date.now() - hit.at > ttl) {
-        hit = { at: Date.now(), collateral: dcap.getCollateral(pccsUrl, bytes) };
+        hit = { at: Date.now(), collateral: options.getCollateral ? options.getCollateral(quoteHex) : dcap.getCollateral(pccsUrl, bytes) };
         const mine = hit;
         hit.collateral.catch(() => {
           if (cache.get(key) === mine) cache.delete(key);
@@ -74,6 +76,7 @@ export function dcapVerifier(options: DcapOptions = {}): Verifiers["tdxQuote"] {
       const collateral = await hit.collateral;
       verified = dcap.verify(bytes, collateral as never, Math.floor(Date.now() / 1000)) as never;
     } catch (cause) {
+      if (cause instanceof TeeError) throw cause;
       const message = String((cause as Error)?.message ?? cause);
       if (looksLikeNetwork(message)) throw new TeeError("verifier_unavailable", `Intel collateral unavailable: ${message}`, { retryable: true, cause });
       throw new Error(message);

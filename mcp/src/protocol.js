@@ -64,7 +64,7 @@ export const failure = (id, code, message) => ({ jsonrpc: "2.0", id, error: { co
  *   collateral?: Parameters<typeof createVerifier>[0]["collateral"],
  *   host?: import("@tzarebczan/tee-attest-router").HostOptions,
  *   now?: () => number,
- *   attest?: (call: { provider: string, model: string, apiKey: string }) => Promise<any>,
+ *   attest?: (call: { provider: string, model: string, apiKey: string, signal: AbortSignal }) => Promise<any>,
  *   apiKeys?: { near?: string, venice?: string },
  *   attestTimeoutMs?: number,
  *   onError?: (error: unknown) => void,

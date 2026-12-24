@@ -71,6 +71,12 @@ for (const mode of ["workers", "shared", "inline"]) {
       const verdicts = await pool.verifyBatch([calls[good], weakened, calls[good], weakened]);
       assert.deepEqual(verdicts.map((verdict) => verdict.result), ["ok", "unsupported_request", "ok", "unsupported_request"]);
       assert.deepEqual(verdicts.map((verdict) => verdict.ok), [true, false, true, false]);
+      const sparse = { request: { ...calls[good].request, policy: { optional_checks: new Array(1) } } };
+      assert.equal(engine.verify(sparse.request).result, "unsupported_request");
+      assert.equal(engine.inspect(sparse.request).error.code, "unsupported_request");
+      const broken = { get request() { throw new Error("unreadable"); } };
+      const batch = await pool.verifyBatch([calls[good], sparse, broken, { ...calls[good], host: { now: 1n } }, calls[good]]);
+      assert.deepEqual(batch.map((v) => v.result), ["ok", "unsupported_request", "unsupported_request", "unsupported_request", "ok"]);
       assert.equal((await pool.verify(weakened.request, weakened.host)).result, "unsupported_request");
       assert.equal((await pool.inspect(weakened.request, weakened.host)).error.code, "unsupported_request");
     } finally {

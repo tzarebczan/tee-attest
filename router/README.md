@@ -76,11 +76,12 @@ const { collateral: fetched, sources } = await collateral.forNeeds(verdict.error
 ```
 
 - **Cached by URL.** AMD certificates never change for a given URL and are kept for 30 days.
-  Intel's answers are kept for an hour, and never past the `nextUpdate` of a TCB info or QE
-  identity. A 404 is remembered for a minute.
-- **One upstream request per URL.** Concurrent callers that need the same URL share it.
+  Intel's answers are kept for up to an hour. For TCB info and QE identity JSON, the cache
+  also stops at `nextUpdate`. Binary CRLs use the hourly TTL. The engine checks expiry on
+  every verification, including cache hits. A 404 is remembered for a minute.
+- **One upstream request per URL.** Concurrent callers that need the same URL share it. A stalled cache read or write times out within one second.
 - **Rate limits are obeyed.** A vendor's 429 or 503 starts a cooldown for that host (its
-  `Retry-After`, else 30 s, at most 10 min). Until it ends the host is not contacted and
+  `Retry-After`, else 30 s, at most 10 min). Overlapping pauses keep the latest deadline. Until it ends the host is not contacted and
   callers fail at once with `CollateralError` code `rate_limited` and `retryAfterSeconds`.
 - **At most two requests at a time per host**, and a bounded queue behind them.
 - **The cache needs no trust.** Collateral is evidence: the engine checks every certificate,
@@ -189,6 +190,5 @@ needs Node 22.19 or later). The live test is the only one that uses the network.
 ## Not done
 
 - AMD's revocation list for the ASK/ASVK is not fetched (the engine does not check it).
-- CRL `nextUpdate` is not read for cache lifetimes: Intel's CRLs are kept for the plain TTL.
 - A VLEK certificate cannot be fetched (AMD does not publish it): send it with the evidence.
 - `HEAD` is not offered, and the content type of a POST body is not checked.

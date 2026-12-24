@@ -35,9 +35,17 @@ function lossyAt(value: unknown, path: string, depth = 0): string | undefined {
   if (typeof value === "number") return Number.isFinite(value) ? undefined : path;
   if (value === null || typeof value !== "object") return undefined;
   if (depth > 64) return path;
-  const entries: [string, unknown][] = Array.isArray(value) ? value.map((item, index) => [`[${index}]`, item]) : Object.entries(value).map(([key, item]) => [`.${key}`, item]);
-  for (const [step, item] of entries) {
-    const found = lossyAt(item, path + step, depth + 1);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const at = `${path}[${i}]`;
+      if (!(i in value)) return at;
+      const found = lossyAt(value[i], at, depth + 1);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  for (const [key, item] of Object.entries(value)) {
+    const found = lossyAt(item, `${path}.${key}`, depth + 1);
     if (found !== undefined) return found;
   }
   return undefined;

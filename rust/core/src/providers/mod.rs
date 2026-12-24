@@ -127,7 +127,10 @@ pub fn validate_host(host: &Host) -> Result<(), VerifyError> {
         if descriptor.dstack && descriptor.hardware.iter().any(|h| h != "tdx") {
             return Err(VerifyError::unsupported(format!("provider {id:?}: a dstack workload needs TDX only")));
         }
-        Binding::resolve(Some(&descriptor.binding), &["raw", "fields", "channel/v1", "rule"], id)?;
+        let binding = Binding::resolve(Some(&descriptor.binding), &["raw", "fields", "channel/v1", "rule"], id)?;
+        for hardware in &descriptor.hardware {
+            binding.validate_hardware(hardware)?;
+        }
     }
     Ok(())
 }

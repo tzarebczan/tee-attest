@@ -47,6 +47,7 @@ export declare function validateRule(rule: HashRule): void;
 /** Resolve a request's choice against what an adapter offers. `offered[0]` is the default. */
 export declare function resolveBinding(spec: BindingSpec | undefined, offered: readonly string[], provider: string): Binding;
 export declare function bindingName(binding: Binding): string;
+export declare function validateHardware(binding: Binding, hardware: string): void;
 /** Refuse a rule the hardware cannot carry, and expectations the rule would not check. */
 export declare function validateBinding(binding: Binding, expected: Expected, hardware: string): void;
 /** Run the binding checks against verified facts. */

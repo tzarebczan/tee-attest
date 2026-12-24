@@ -476,6 +476,13 @@ impl Verdict {
         self.checks.iter().find(|c| c.name == name)
     }
 
+    /// A hardware error after preparation retains the selected binding and trust roots.
+    pub(crate) fn with_error(mut self, error: VerifyError) -> Self {
+        self.result = error.code.as_str();
+        self.error = Some(error);
+        self
+    }
+
     pub fn failed(provider: &str, error: VerifyError) -> Verdict {
         Verdict {
             ok: false,

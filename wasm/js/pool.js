@@ -10,7 +10,7 @@
 // A worker that dies or an engine that traps never yields a passing verdict: its calls come
 // back as `verifier_unavailable`.
 
-import { compile, Engine, EngineError, hostAt, refusal, unavailable } from "./engine.js";
+import { compile, Engine, EngineError, hostAt, refusal, unavailable, unsupported } from "./engine.js";
 
 const encoder = new TextEncoder();
 const isNode = typeof process !== "undefined" && !!process.versions?.node && typeof Deno === "undefined" && typeof Bun === "undefined";
@@ -241,9 +241,20 @@ export class VerifierPool {
     if (this.#closed) throw new EngineError("the pool is closed");
     // A request JSON cannot carry whole is refused here; the engine is handed an empty call in
     // its place, and whatever it answers to that is not used.
-    const refused = calls.map((call) => refusal(call.request));
-    const inputs = calls.map((call, index) => (refused[index] ? "{}" : JSON.stringify({ request: call.request, host: hostAt(call.host ?? options.host) })));
-    const failed = (index, why) => unavailable(calls[index].request, why);
+    const refused = new Array(calls.length);
+    const inputs = [];
+    for (let i = 0; i < calls.length; i++) {
+      try {
+        const { request, host } = calls[i];
+        refused[i] = refusal(request);
+        inputs.push(refused[i] ? "{}" : JSON.stringify({ request, host: hostAt(host ?? options.host) }));
+      } catch {
+        // Even reading the provider again can throw if a getter failed during preflight.
+        refused[i] = unsupported(undefined, "this call could not be serialized as JSON");
+        inputs.push("{}");
+      }
+    }
+    const failed = (index, why) => refused[index] ?? unavailable(calls[index].request, why);
     const parse = (index, text) => {
       if (refused[index]) return refused[index];
       try {

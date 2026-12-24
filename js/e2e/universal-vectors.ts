@@ -198,6 +198,13 @@ const validity = { notBefore: NOW - 30 * DAY, notAfter: NOW + 3650 * DAY };
     expect: { result: "verifier_unavailable", needs: ["Milan", "Genoa", "Turin"].map((product) => ({ kind: "amd-kds-chain", product, url: `https://kdsintf.amd.com/vcek/v1/${product}/cert_chain` })) },
   });
   vector({
+    name: "real-milan-vcek-partial-chain",
+    description: "A VCEK and one issuer still need the AMD chain.",
+    request: { provider: "gcp-cvm", evidence: evidence(report, [vcek, chain.split("-----END CERTIFICATE-----")[0] + "-----END CERTIFICATE-----"]), expect: { report_data: reportData }, policy: ANY },
+    host,
+    expect: { result: "verifier_unavailable", hardware: "sev-snp", binding: "raw", trust_anchors: "production", needs: ["Milan", "Genoa", "Turin"].map((product) => ({ kind: "amd-kds-chain", product, url: `https://kdsintf.amd.com/vcek/v1/${product}/cert_chain` })) },
+  });
+  vector({
     name: "real-milan-inspect",
     description: "inspect reads a report without verifying anything: the answer says verified false and lists what a verification would need.",
     op: "inspect",
@@ -376,19 +383,27 @@ const validity = { notBefore: NOW - 30 * DAY, notAfter: NOW + 3650 * DAY };
     });
   }
   const good = build();
+  const vlek = build({ vlek: true });
+  vector({
+    name: "synthetic-vlek-partial-chain",
+    description: "A VLEK with its ASVK but no ARK needs the VLEK chain from AMD.",
+    request: request({ snp: { report: vlek.evidence.snp.report, certs: vlek.certs.slice(0, 2) } }),
+    host: vlek.host,
+    expect: { result: "verifier_unavailable", hardware: "sev-snp", binding: "raw", trust_anchors: "custom", needs: [{ kind: "amd-kds-chain", product: "Milan", url: "https://kdsintf.amd.com/vlek/v1/Milan/cert_chain" }] },
+  });
   vector({
     name: "synthetic-vlek",
     description: "A report signed by a VLEK (a cloud provider's key, under AMD's ASVK and the same root).",
-    request: request(build({ vlek: true }).evidence),
+    request: request(vlek.evidence),
     host: good.host,
     expect: { result: "ok", checks: checks(SNP), facts: { signer: "vlek" } },
   });
   vector({
     name: "synthetic-vlek-certificate-missing",
     description: "A VLEK-signed report that came with a VCEK certificate only. A VLEK certificate cannot be fetched from AMD by the verifier, so the answer says where it comes from.",
-    request: request({ snp: { report: build({ vlek: true }).evidence.snp.report, certs: good.certs } }),
+    request: request({ snp: { report: vlek.evidence.snp.report, certs: good.certs } }),
     host: good.host,
-    expect: { result: "verifier_unavailable", needs: [{ kind: "amd-vlek", note: "a VLEK certificate comes from the cloud provider, with the evidence" }] },
+    expect: { result: "verifier_unavailable", hardware: "sev-snp", binding: "raw", trust_anchors: "custom", needs: [{ kind: "amd-vlek", note: "a VLEK certificate comes from the cloud provider, with the evidence" }] },
   });
   vector({
     name: "synthetic-cert-table",
@@ -1993,6 +2008,16 @@ const nearCase = (role: string) => liveNear.cases.find((c: any) => c.role === ro
     host: { ...snpHost, providers: [{ id: "bad-cloud", hardware: ["sev-snp"], binding: { hash: "sha256", parts: [{ utf8: "constant" }] } }] },
     expect: { result: "unsupported_request" },
   });
+
+  for (const [binding, hardware] of [["raw", ["sev-snp", "nitro"]], ["fields", ["nitro", "tdx"]]] as const) {
+    vector({
+      name: `registered-provider-incompatible-${binding}`,
+      description: "The host registry is invalid even when the call uses a different, built-in provider.",
+      request: { provider: "custom", evidence: snp(filled(64, 0x6a)), expect: { report_data: "6a".repeat(64) }, policy: ANY },
+      host: { ...snpHost, providers: [{ id: "bad-cloud", hardware, binding }] },
+      expect: { result: "unsupported_request" },
+    });
+  }
 
   // ----- what every adapter refuses -----
   vector({ name: "unknown-provider", description: "A provider id nobody registered.", request: { provider: "nobody", evidence: {}, policy: ANY }, host: snpHost, expect: { result: "unsupported_request" } });

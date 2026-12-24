@@ -144,6 +144,10 @@ function leafKind(cert) {
         return "vlek";
     return undefined;
 }
+// A repeated copy of one issuer cannot supply both the intermediate and the root.
+function incompleteChain(rsa) {
+    return rsa.every((cert) => equalBytes(cert.der, rsa[0].der));
+}
 async function buildChain(evidence, report, signer, host) {
     const hint = evidence.productHint;
     const certs = evidence.certs.map((der) => {
@@ -164,11 +168,11 @@ async function buildChain(evidence, report, signer, host) {
     const rsa = certs.filter((c) => c.isRsa());
     const [leaf] = leaves;
     if (!leaf)
-        throw unavailable(`the report's ${signer.toUpperCase()} certificate did not come with the request`, kdsNeeds(report, signer, hint, true, rsa.length === 0));
+        throw unavailable(`the report's ${signer.toUpperCase()} certificate did not come with the request`, kdsNeeds(report, signer, hint, true, incompleteChain(rsa)));
     if (leaves.length > 1)
         throw rejected(`more than one ${signer.toUpperCase()} certificate came with the report`);
-    if (rsa.length === 0)
-        throw unavailable("AMD's certificate chain (ASK and ARK) did not come with the request", kdsNeeds(report, signer, hint, false, true));
+    if (incompleteChain(rsa))
+        throw unavailable("AMD's certificate chain (intermediate and ARK) is incomplete", kdsNeeds(report, signer, hint, false, true));
     const ark = rsa.find((c) => pinOf(c) !== undefined);
     if (!ark)
         throw rejected("no certificate with the report is a pinned AMD root (ARK)");
@@ -294,8 +298,8 @@ export function inspect(evidence) {
     out.signer = signer;
     const certs = evidence.certs.flatMap((der) => Cert.tryParse(der) ?? []);
     const hasLeaf = certs.some((c) => c.isP384() && leafKind(c) === signer);
-    const hasChain = certs.filter((c) => c.isRsa()).length >= 2;
-    return { summary: out, needs: kdsNeeds(report, signer, evidence.productHint, !hasLeaf, !hasChain) };
+    const rsa = certs.filter((c) => c.isRsa());
+    return { summary: out, needs: kdsNeeds(report, signer, evidence.productHint, !hasLeaf, incompleteChain(rsa)) };
 }
 export async function verify(evidence, host) {
     const report = parseReport(evidence.body);

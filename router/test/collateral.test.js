@@ -403,3 +403,64 @@ test("a collateral source cannot be made without a fetch", () => {
   assert.throws(() => createCollateralSource({}), TypeError);
   assert.throws(() => createCollateralSource(), TypeError);
 });
+
+test("a cache write that never settles cannot strand this URL or its waiters", { timeout: 2000 }, async () => {
+  const vendors = fakeVendors();
+  const store = { get: () => undefined, set: () => new Promise(() => {}) };
+  const source = createCollateralSource({ fetch: vendors.fetch, store, limits: { timeoutMs: 30 } });
+  const load = () => source.forNeeds(vcekNeed(urls.vcek.Milan));
+  const [first, joined] = await Promise.all([load(), load()]);
+  assert.deepEqual(joined, first);
+  assert.equal(vendors.requests.length, 1);
+  assert.deepEqual(await load(), first);
+  assert.equal(vendors.requests.length, 2);
+  assert.equal(source.stats().store_errors, 2);
+});
+
+test("a stalled cache read times out as a miss", { timeout: 2000 }, async () => {
+  const vendors = fakeVendors();
+  const store = { get: () => new Promise(() => {}), set() {} };
+  const source = createCollateralSource({ fetch: vendors.fetch, store, limits: { timeoutMs: 30 } });
+  await source.forNeeds(vcekNeed(urls.vcek.Milan));
+  assert.equal(vendors.requests.length, 1);
+  assert.equal(source.stats().store_errors, 1);
+});
+
+test("an expired flight cannot delete its replacement when it finishes", async (t) => {
+  const clock = t.mock.method(Date, "now", () => 1000);
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  let count = 0;
+  const source = createCollateralSource({ fetch: () => (++count === 1 ? first : second).promise, ttl: { amd: 0 } });
+  const load = () => source.forNeeds(vcekNeed(urls.vcek.Milan));
+  const old = load();
+  await new Promise(setImmediate);
+  clock.mock.mockImplementation(() => 31000);
+  const current = load();
+  await new Promise(setImmediate);
+  assert.equal(count, 2);
+  first.resolve(new Response("old"));
+  await old;
+  const joined = load();
+  second.resolve(new Response("new"));
+  assert.deepEqual(await joined, await current);
+  assert.equal(count, 2);
+});
+
+test("a concurrent one-second 503 cannot shorten a 120-second 429 cooldown", async () => {
+  const vendors = fakeVendors();
+  const clock = clockAt(MILAN_NOW);
+  const short = Promise.withResolvers();
+  vendors.answers.set(urls.vcek.Milan, () => new Response(null, { status: 429, headers: { "retry-after": "120" } }));
+  vendors.answers.set(urls.vcek.Genoa, () => short.promise);
+  const source = createCollateralSource({ fetch: vendors.fetch, now: clock });
+  const longCall = source.forNeeds(vcekNeed(urls.vcek.Milan));
+  const shortCall = source.forNeeds(vcekNeed(urls.vcek.Genoa));
+  await assert.rejects(longCall, { code: "rate_limited", retryAfterSeconds: 120 });
+  clock.now++;
+  short.resolve(new Response(null, { status: 503, headers: { "retry-after": "1" } }));
+  await assert.rejects(shortCall, { code: "rate_limited", retryAfterSeconds: 119 });
+  clock.now += 2;
+  await assert.rejects(source.forNeeds(vcekNeed(urls.vcek.Turin)), { code: "rate_limited", retryAfterSeconds: 117 });
+  assert.equal(vendors.requests.length, 2);
+});

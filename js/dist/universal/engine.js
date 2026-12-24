@@ -235,10 +235,10 @@ async function judge(adapter, request, host) {
     catch (error) {
         if (!(error instanceof HardwareError))
             throw error;
-        if (error.kind === "unavailable")
-            throw VerifyError.unavailable(error.message, error.needs);
-        if (error.kind === "malformed")
-            throw VerifyError.malformed(error.message);
+        if (error.kind !== "rejected") {
+            const failure = error.kind === "unavailable" ? VerifyError.unavailable(error.message, error.needs) : VerifyError.malformed(error.message);
+            return { ...verdict, result: failure.code, error: errorInfo(failure) };
+        }
         // The hardware trust anchor failed: this is the only check, and it is never optional.
         verdict.checks = [{ name: "quote", ok: false, optional: false, detail: `${VENDOR[kind]}: ${error.message}` }];
         return verdict;

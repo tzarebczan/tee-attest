@@ -294,8 +294,13 @@ const LIVE_CAVEATS = {
 
 const withDeadline = (work, ms) =>
   new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(Object.assign(new Error(`no answer within ${Math.round(ms / 1000)} seconds`), { code: "network_error", retryable: true })), ms);
-    work.then(
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      const error = Object.assign(new Error(`no answer within ${Math.round(ms / 1000)} seconds`), { code: "network_error", retryable: true });
+      controller.abort(error);
+      reject(error);
+    }, ms);
+    Promise.resolve().then(() => work(controller.signal)).then(
       (value) => (clearTimeout(timer), resolve(value)),
       (error) => (clearTimeout(timer), reject(error)),
     );
@@ -305,7 +310,7 @@ const withDeadline = (work, ms) =>
  * @param {{
  *   verifier: import("@tzarebczan/tee-attest-router").Verifier,
  *   fetches: boolean,
- *   attest?: (call: { provider: string, model: string, apiKey: string }) => Promise<any>,
+ *   attest?: (call: { provider: string, model: string, apiKey: string, signal: AbortSignal }) => Promise<any>,
  *   apiKeys?: Record<string, string | undefined>,
  *   attestTimeoutMs?: number,
  * }} options
@@ -352,7 +357,7 @@ export function createTools({ verifier, fetches, attest, apiKeys = {}, attestTim
     const scrub = (value) => clean(String(value ?? "").split(apiKey).join("[api key]"));
     let attestation;
     try {
-      attestation = await withDeadline(Promise.resolve().then(() => attest({ provider, model, apiKey })), attestTimeoutMs);
+      attestation = await withDeadline((signal) => attest({ provider, model, apiKey, signal }), attestTimeoutMs);
     } catch (error) {
       const code = typeof error?.code === "string" ? clean(error.code, 40) : "verifier_unavailable";
       if ((code === "attestation_rejected" || code === "measurements_changed") && Array.isArray(error.failures)) {

@@ -84,7 +84,7 @@ A field may be left out; it may not be `null`. Many JSON writers turn an `undefi
 missing field and a `NaN` into `null`, and a limit or an expectation that vanished that way
 would be a check the caller believes in and nobody runs. The engine refuses `null`
 (`unsupported_request`), and the JavaScript wrappers refuse a request that holds an
-`undefined` or a number that is not finite before it is written as JSON.
+`undefined`, a sparse array or a number that is not finite before it is written as JSON.
 
 Binary values are hex (an optional `0x`, either case). Evidence and certificates may instead
 be standard base64 with the prefix `base64:`; certificates may be PEM. Values in `expect` are
@@ -180,7 +180,8 @@ evidence is worth reporting, and `facts` stays empty.
 | `unsupported_request` | the request asks for something that is not offered, or is not well formed |
 | `verifier_unavailable` | collateral is missing: `error.needs` says what to fetch (§4.4). Not a rejection; worth retrying |
 
-For the three error results `ok` is false, `checks` is empty and `error` is set.
+For the three error results `ok` is false, `checks` is empty and `error` is set. Errors after
+bundle preparation retain the selected `hardware`, `binding` and `trust_anchors`.
 
 ## 4. Layer 1: hardware verifiers
 
@@ -291,7 +292,8 @@ The caller fetches what is needed and calls again with `collateral`:
 
 - `collateral.tdx`: the object `dcap-qvl` reads (`QuoteCollateralV3`). Binary fields are hex;
   arrays of byte values, as the JavaScript `dcap-qvl` writes them, are also read.
-- `collateral.snp_certs`: certificates, PEM or binary, in any order.
+- `collateral.snp_certs`: certificates, PEM or binary, in any order. Both `inspect` and `verify`
+  ask for the chain when fewer than two distinct RSA certificates are present.
 
 **Collateral is evidence, not trust.** Every piece is signed by the vendor and verified
 against the pinned roots on every call, so whoever fetched, cached or relayed it cannot forge
@@ -595,7 +597,8 @@ A host adds a provider as data, without code:
   "dstack": false, "gaps": ["…"] }
 ```
 
-It takes canonical evidence. Its binding is fixed by the host: a request cannot swap it. An id
+It takes canonical evidence. At registration the fixed binding must work on every hardware
+kind listed (§5). A request cannot change it. An id
 is 2 to 40 of `a-z`, `0-9`, `-` and cannot be a built-in id, so nobody can shadow `near`.
 
 A provider whose evidence needs real parsing gets an adapter file in `providers/` and vectors.
@@ -683,9 +686,12 @@ A verdict is answered with 200 whatever it says, a rejection included: the calle
 `verdict.ok`. Only `verifier_unavailable` is a 503, with `Retry-After`. A body over 2 MiB is
 refused with 413.
 
-The collateral cache is the point. Vendor answers are cached by URL (AMD's certificates for
-30 days; Intel's answers for an hour and never past their own `nextUpdate`), concurrent
-requests for the same URL share one upstream request, a vendor's 429 or 503 starts a cooldown
+The router caches vendor answers by URL. AMD certificates stay cached for 30 days and Intel's
+answers for up to an hour. TCB info and QE identity JSON are also capped
+at their `nextUpdate`. Binary CRLs use the hourly TTL. The engine checks expiration on
+every verification, including cache hits. Concurrent requests for the same URL share one
+upstream request. Cache reads and writes time out within one second. An abandoned request
+can only be joined until its deadline. A vendor's 429 or 503 starts or extends a cooldown
 during which that host is not contacted (callers get 503 and `Retry-After`), and upstream
 concurrency per host is capped. A fleet behind one router asks AMD for a given VCEK once.
 Because collateral is evidence (§4.4), the cache needs no trust: a poisoned entry can only
@@ -719,6 +725,10 @@ an agent can check an enclave, sandbox or endpoint before it sends secrets.
 Every verdict comes with `safe_to_send_secrets`, which is true only for `ok` under production
 trust anchors, and a text that starts with `VERIFIED` or `NOT VERIFIED — do not send secrets`.
 The time and the trust anchors come from the server's configuration, never from a tool call.
+
+Stdio applies the concurrency limit between messages, including within a single input
+chunk, and pauses dispatch while stdout is backpressured. The live provider deadline
+cancels network requests and prevents a cancelled attempt from starting a pin commit.
 
 ### 10.8 Python and Go
 
@@ -801,8 +811,8 @@ Not checked, written down rather than hidden:
   shown, which no genuine quote at hand carries.
 - Tampered and malformed cases are derived from both kinds.
 
-244 vectors: `snp.json` 74, `nitro.json` 58, `tdx.json` 31, `bindings.json` 39,
-`providers.json` 42. 188 of them demand an answer other than `ok`.
+248 vectors: `snp.json` 76, `nitro.json` 58, `tdx.json` 31, `bindings.json` 39,
+`providers.json` 44. 192 of them demand an answer other than `ok`.
 
 Expectations are written by hand in `js/e2e/universal-vectors.ts` and the generator refuses to
 write a file when the engine disagrees with one. Every implementation runs every vector:

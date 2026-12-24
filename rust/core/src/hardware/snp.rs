@@ -202,6 +202,15 @@ struct Chain {
     custom: bool,
 }
 
+// Both inspect and verify need two distinct issuers, even if one was supplied twice.
+fn issuers(certs: &[Cert]) -> Vec<&Cert> {
+    certs.iter().filter(|c| matches!(c.public_key(), PublicKey::Rsa(_))).collect()
+}
+
+fn incomplete_chain(rsa: &[&Cert]) -> bool {
+    rsa.first().is_none_or(|first| rsa.iter().all(|cert| cert.der() == first.der()))
+}
+
 fn build_chain(evidence: &HardwareEvidence, report: &Report, signer: Signer, host: &Host) -> Result<Chain, HardwareError> {
     let hint = evidence.product_hint.as_deref();
     let rejected = |why: String| HardwareError::Rejected(why);
@@ -218,20 +227,21 @@ fn build_chain(evidence: &HardwareEvidence, report: &Report, signer: Signer, hos
     let mut leaves: Vec<&Cert> = certs.iter().filter(|c| c.is_p384() && leaf_kind(c) == Some(signer)).collect();
     leaves.sort_by(|a, b| a.der().cmp(b.der()));
     leaves.dedup_by(|a, b| a.der() == b.der());
-    let rsa: Vec<&Cert> = certs.iter().filter(|c| matches!(c.public_key(), PublicKey::Rsa(_))).collect();
+    let rsa = issuers(&certs);
+    let missing_chain = incomplete_chain(&rsa);
     let leaf = match leaves.as_slice() {
         [] => {
             return Err(HardwareError::Unavailable {
                 message: format!("the report's {} certificate did not come with the request", signer.as_str().to_uppercase()),
-                needs: kds_needs(report, signer, hint, true, rsa.is_empty()),
+                needs: kds_needs(report, signer, hint, true, missing_chain),
             });
         }
         [leaf] => *leaf,
         _ => return Err(rejected(format!("more than one {} certificate came with the report", signer.as_str().to_uppercase()))),
     };
-    if rsa.is_empty() {
+    if missing_chain {
         return Err(HardwareError::Unavailable {
-            message: "AMD's certificate chain (ASK and ARK) did not come with the request".into(),
+            message: "AMD's certificate chain (intermediate and ARK) is incomplete".into(),
             needs: kds_needs(report, signer, hint, false, true),
         });
     }
@@ -371,8 +381,8 @@ impl HardwareVerifier for Snp {
                 summary.insert("signer".into(), json!(signer.as_str()));
                 let certs: Vec<Cert> = evidence.certs.iter().filter_map(|der| Cert::from_der(der).ok()).collect();
                 let has_leaf = certs.iter().any(|c| c.is_p384() && leaf_kind(c) == Some(signer));
-                let has_chain = certs.iter().filter(|c| matches!(c.public_key(), PublicKey::Rsa(_))).count() >= 2;
-                needs = kds_needs(&report, signer, evidence.product_hint.as_deref(), !has_leaf, !has_chain);
+                let missing_chain = incomplete_chain(&issuers(&certs));
+                needs = kds_needs(&report, signer, evidence.product_hint.as_deref(), !has_leaf, missing_chain);
             }
             Err(why) => {
                 summary.insert("signer".into(), json!(why));
