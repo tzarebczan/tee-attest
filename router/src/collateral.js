@@ -265,14 +265,20 @@ function issuerChain(answer, names, what) {
  *   now?: () => number,
  *   ttl?: { amd?: number, intel?: number, negative?: number },
  *   limits?: { perHost?: number, maxQueue?: number, cooldownSeconds?: number, maxCooldownSeconds?: number, timeoutMs?: number, maxResponseBytes?: number },
- * }} options `now` gives Unix seconds; the times to live are seconds.
+ * }} options `now` gives Unix seconds or milliseconds (12+ digits). TTLs are in seconds.
  */
 export function createCollateralSource(options) {
   // Called as a plain function: a Worker's fetch refuses to run as a method of another object.
   const doFetch = options?.fetch;
   if (typeof doFetch !== "function") throw new TypeError("createCollateralSource needs the fetch to reach the vendors with");
   const store = options.store ?? createMemoryStore();
-  const now = options.now ?? (() => Math.floor(Date.now() / 1000));
+  const clock = options.now;
+  const nowMs = () => {
+    if (!clock) return Date.now();
+    const value = clock();
+    return value >= 100_000_000_000 ? value : value * 1000;
+  };
+  const now = () => nowMs() / 1000;
   const ttl = { ...DEFAULT_TTL, ...options.ttl };
   const limits = { ...DEFAULT_LIMITS, ...options.limits };
   const rawLimit = Math.min(512 * 1024, limits.maxResponseBytes);
@@ -290,7 +296,7 @@ export function createCollateralSource(options) {
   const coolingUntil = new Map();
 
   function refuseWhileCooling(host) {
-    const left = (coolingUntil.get(host) ?? 0) - now();
+    const left = Math.ceil((coolingUntil.get(host) ?? 0) - now());
     if (left <= 0) return;
     counters.cooldown_fast_fails++;
     throw new CollateralError("rate_limited", `${host} is cooling down for ${left} s`, { retryAfterSeconds: left, host });
@@ -302,8 +308,8 @@ export function createCollateralSource(options) {
     const bad = new CollateralError("malformed", "unexpected vendor collateral");
     if (!body.length || body.length > rawLimit) throw bad;
     headers["content-type"] = rawContentType(headers["content-type"], raw.format);
-    const at = now();
-    let deadline = Infinity;
+    const atMs = nowMs();
+    let deadlineMs = Infinity;
     try {
       if (raw.issuers) {
         const present = raw.issuers.filter((name) => headers[name] !== undefined);
@@ -318,15 +324,15 @@ export function createCollateralSource(options) {
         const { document, signature } = signedDocument(answer, raw.format, raw.format);
         if (!Number.isInteger(document.version) || document.version < 1 || signature.length < 128) throw bad;
         if (typeof document.issueDate !== "string" || !Number.isFinite(Date.parse(document.issueDate))) throw bad;
-        deadline = Date.parse(document.nextUpdate) / 1000;
-        if (typeof document.nextUpdate !== "string" || !(deadline > at)) throw bad;
+        deadlineMs = Date.parse(document.nextUpdate);
+        if (typeof document.nextUpdate !== "string" || !(deadlineMs > atMs)) throw bad;
       } else if (!plausibleBinary(body, raw.format)) throw bad;
     } catch {
       throw bad;
     }
-    answer.hardDeadline = deadline;
-    answer.expires = Math.min(answer.expires ?? Infinity, deadline, at + raw.ttl);
-    answer.staleUntil = Math.min(answer.expires + raw.stale, deadline);
+    answer.hardDeadlineMs = deadlineMs;
+    answer.expires = Math.min(answer.expires ?? Infinity, deadlineMs / 1000, atMs / 1000 + raw.ttl);
+    answer.staleUntil = Math.min(answer.expires + raw.stale, deadlineMs / 1000);
   }
 
   async function read(key, raw) {
@@ -535,18 +541,34 @@ export function createCollateralSource(options) {
   async function amd(needs, sources) {
     const leaves = needs.filter((need) => need.kind === "amd-kds-vcek").map((need) => ({ product: need.product, url: vendorUrl(need.url) }));
     const chains = needs.filter((need) => need.kind === "amd-kds-chain").map((need) => ({ product: need.product, url: vendorUrl(need.url) }));
+    let cooldown;
+    const loadCandidate = async (url) => {
+      // After the first cooldown error, only fresh entries can complete a candidate.
+      if (cooldown) {
+        const answer = await read(url.href);
+        if (!answer || answer.expires <= now()) return undefined;
+        counters.hits++;
+        return { answer, from: "cache" };
+      }
+      try {
+        return await load(url);
+      } catch (error) {
+        if (!(error instanceof CollateralError) || error.code !== "rate_limited") throw error;
+        cooldown = error;
+        return undefined;
+      }
+    };
     const chainOf = async ({ url }) => {
-      const { answer, from } = await load(url);
-      if (answer.status !== 200) return undefined;
+      const loaded = await loadCandidate(url);
+      if (loaded?.answer.status !== 200) return undefined;
       let pem;
       try {
-        pem = text(answer.body);
+        pem = text(loaded.answer.body);
       } catch {
         pem = "";
       }
       if (!pem.includes("-----BEGIN CERTIFICATE-----")) throw new CollateralError("malformed", "AMD's certificate chain is not PEM text");
-      sources.push({ url: url.href, from });
-      return pem;
+      return { pem, source: { url: url.href, from: loaded.from } };
     };
 
     if (leaves.length === 0) {
@@ -554,10 +576,12 @@ export function createCollateralSource(options) {
       // candidate; the engine accepts only the one that signed the VCEK.
       const found = [];
       for (const chain of chains) {
-        const pem = await chainOf(chain);
-        if (pem !== undefined) found.push({ snp_certs: [pem] });
+        const loaded = await chainOf(chain);
+        if (!loaded) continue;
+        sources.push(loaded.source);
+        found.push({ snp_certs: [loaded.pem] });
       }
-      if (found.length === 0) throw new CollateralError("not_found", "AMD has no certificate chain for this report");
+      if (found.length === 0) throw cooldown ?? new CollateralError("not_found", "AMD has no certificate chain for this report");
       return { collateral: found[0], alternatives: found.slice(1) };
     }
 
@@ -565,25 +589,28 @@ export function createCollateralSource(options) {
     for (const leaf of leaves) {
       let loaded;
       try {
-        loaded = await load(leaf.url);
+        loaded = await loadCandidate(leaf.url);
       } catch (error) {
-        // While AMD asks for a pause no other candidate would be asked either.
         if (!(error instanceof CollateralError) || error.code !== "upstream") throw error;
         failure ??= error;
         continue;
       }
-      if (loaded.answer.status !== 200) continue;
-      sources.push({ url: leaf.url.href, from: loaded.from });
+      if (loaded?.answer.status !== 200) continue;
       const certs = [pemOrDer(loaded.answer.body)];
       const chain = chains.find((candidate) => candidate.product === leaf.product);
-      if (chain) {
-        const pem = await chainOf(chain);
-        if (pem === undefined) throw new CollateralError("not_found", `AMD has no ${leaf.product} certificate chain`);
-        certs.push(pem);
+      const issuer = chain && await chainOf(chain);
+      if (chain && !issuer) {
+        if (cooldown) continue;
+        throw new CollateralError("not_found", `AMD has no ${leaf.product} certificate chain`);
+      }
+      sources.push({ url: leaf.url.href, from: loaded.from });
+      if (issuer) {
+        sources.push(issuer.source);
+        certs.push(issuer.pem);
       }
       return { collateral: { snp_certs: certs }, alternatives: [] };
     }
-    throw failure ?? new CollateralError("not_found", "AMD has no VCEK certificate for this report's chip and TCB");
+    throw cooldown ?? failure ?? new CollateralError("not_found", "AMD has no VCEK certificate for this report's chip and TCB");
   }
 
   return {
@@ -596,9 +623,9 @@ export function createCollateralSource(options) {
       const { answer } = await load(target.url, target);
       if (answer.status !== 200) throw new CollateralError("not_found", "no such vendor collateral");
       // A write or a joined flight can finish after Intel's deadline, even on a fresh fetch.
-      const at = now();
-      if (!(at < answer.hardDeadline)) throw new CollateralError("upstream", "Intel collateral reached nextUpdate");
-      const left = Math.floor(answer.expires - at);
+      const atMs = nowMs();
+      if (!(atMs < answer.hardDeadlineMs)) throw new CollateralError("upstream", "Intel collateral reached nextUpdate");
+      const left = Math.floor(answer.expires - atMs / 1000);
       return { body: answer.body, headers: answer.headers, cacheControl: left > 0 ? `public, max-age=${left}` : "no-store" };
     },
 

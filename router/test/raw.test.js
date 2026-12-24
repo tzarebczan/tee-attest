@@ -172,6 +172,30 @@ test("raw GET: Intel nextUpdate bounds both freshness and fallback", async () =>
   assert.equal((await raw(url)).status, 503);
 });
 
+test("raw GET: enforce fractional Intel nextUpdate after persistence", async (t) => {
+  const url = urls.intel.tcb_info;
+  const nextUpdate = "2026-12-24T12:00:00.500Z";
+  const vendors = rawVendors();
+  vendors.answers.set(url, () => Response.json({ tcbInfo: { version: 3, issueDate: "2026-01-01T00:00:00Z", nextUpdate }, signature: "ab".repeat(64) }, { headers: { "tcb-info-issuer-chain": issuer } }));
+  let at;
+  t.mock.method(Date, "now", () => at);
+  for (const now of [undefined, () => at, () => at / 1000]) {
+    at = Date.parse("2026-12-24T12:00:00.250Z");
+    const store = mapStore();
+    const save = store.set;
+    store.set = (...args) => {
+      save(...args);
+      at = Date.parse("2026-12-24T12:00:00.750Z");
+    };
+    const collateral = createCollateralSource({ fetch: vendors.fetch, store, now });
+    const router = createRouter({ engine, collateral });
+    const response = await router.fetch(new Request("https://router.example" + rawPath(url)));
+    assert.equal(store.entries.size, 1);
+    assert.equal(response.status, 502);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  }
+});
+
 test("raw GET: reject Intel JSON that passes nextUpdate during a pending store write", async () => {
   const { vendors, raw, now, store } = setup();
   const url = urls.intel.tcb_info;

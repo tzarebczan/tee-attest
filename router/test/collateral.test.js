@@ -161,6 +161,31 @@ test("AMD: the candidates are asked in order until one has the certificate; a 40
   assert.equal(none.requests.length, 6);
 });
 
+test("AMD: a Milan 500 still allows a cached Genoa VCEK and chain", async () => {
+  const vendors = fakeVendors();
+  vendors.answers.set(urls.vcek.Genoa, () => new Response("Genoa VCEK"));
+  vendors.answers.set(urls.vcek.Milan, () => new Response(null, { status: 500 }));
+  const source = createCollateralSource({ fetch: vendors.fetch, now: clockAt(MILAN_NOW) });
+  const genoa = await source.forNeeds(milanNeeds.filter((need) => need.product === "Genoa"));
+  vendors.requests.length = 0;
+
+  const result = await source.forNeeds(milanNeeds);
+  assert.deepEqual(result.collateral, genoa.collateral);
+  assert.deepEqual(result.sources, [
+    { url: urls.vcek.Genoa, from: "cache" },
+    { url: urls.chain.Genoa, from: "cache" },
+  ]);
+  assert.deepEqual(vendors.requests, [urls.vcek.Milan]);
+});
+
+test("AMD: a Milan 500 keeps its cooldown error when no cached candidate is usable", async () => {
+  const vendors = fakeVendors();
+  vendors.answers.set(urls.vcek.Milan, () => new Response(null, { status: 500, headers: { "retry-after": "42" } }));
+  const source = createCollateralSource({ fetch: vendors.fetch, now: clockAt(MILAN_NOW) });
+  await assert.rejects(source.forNeeds(milanNeeds), { code: "rate_limited", status: 500, retryAfterSeconds: 42 });
+  assert.deepEqual(vendors.requests, [urls.vcek.Milan]);
+});
+
 test("AMD: when only the chain is missing and the report names no product, every chain is a candidate", async () => {
   const vendors = fakeVendors();
   const source = createCollateralSource({ fetch: vendors.fetch, now: clockAt(MILAN_NOW) });
