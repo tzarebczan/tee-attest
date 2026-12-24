@@ -5,7 +5,7 @@ export interface DstackEvent {
     readonly event: string;
     readonly event_payload: string;
 }
-/** Decode and validate an event log (SPEC §5.8): an array; integer imr 0..3 and event_type 0..2^32-1; hex digest and payload. */
+/** Decode and validate an event log (SPEC §5.8): an array; integer imr 0..3 and event_type 0..2^32-1; hex digest and payload; RTMR3 names without a colon; one event per measured value. */
 export declare function decodeEventLog(value: unknown): DstackEvent[];
 /**
  * dstack extends RTMR3 with sha384(type_le32 ":" name ":" payload) for each

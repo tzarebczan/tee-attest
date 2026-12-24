@@ -128,7 +128,7 @@ The `tls-pinned-gateway` wire is not available in a page (it cannot see the TLS 
 
 | | |
 |---|---|
-| `new Attestor({ verifiers, policy, measurements, fetch, onReceipt })` | `attest(provider, model)`, `attestCached(provider, model, ttlMs)`, `invalidate()` |
+| `new Attestor({ verifiers, policy, measurements, fetch, onReceipt })` | `attest(provider, model, { signal })` (options optional), `attestCached(provider, model, ttlMs)`, `invalidate()` |
 | `policy` | `allowedTcbStatuses` (`["UpToDate"]`), `requireGpu` (true), `optionalChecks` ([]; only `tcb`, `rtmr3`, `compose`, `gpu` may be listed) |
 | `measurements` | `allow: [{ mrTd?, composeHash?, osImageHash? }]`, `pins: PinStore \| false`, `acceptNew`, `decide(…)` |
 | `createAttestedFetch({ attestor, provider, wire, attest, signatures, require, onUnverified, pinnedFetch, fetch, signatureWaits, backgroundDeadlineMs })` | returns a `fetch` with `.settle()`, `.stats`, `.last`, `.attestation`; options are validated when built |
@@ -146,6 +146,10 @@ means the deployment changed: review it, then attest once with `acceptNew: true`
 `TLS_PIN_MISMATCH` must not be retried blindly; `transport_stopped` means a background
 check failed: build a new fetch after investigating. HTTP 401/403/402 come back as plain
 responses (bad key, no access, no credit).
+
+Pass an optional `AbortSignal` to a fresh `attest` call to cancel provider evidence fetches
+and prevent a pending measurement decision from committing pins. A commit that has already
+started cannot be rolled back. Cached calls continue to share their own attestation.
 
 ## Adding a provider
 

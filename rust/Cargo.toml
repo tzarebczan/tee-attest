@@ -7,6 +7,10 @@ description = "Verify confidential-inference enclaves (Intel TDX + NVIDIA GPU, d
 license = "MIT"
 publish = false
 
+[workspace]
+members = [".", "core"]
+default-members = [".", "core"]
+
 [features]
 default = ["dcap", "nras"]
 # Intel DCAP quote verification with Phala's dcap-qvl (collateral from Intel PCS by default).
@@ -15,6 +19,9 @@ dcap = ["dep:dcap-qvl", "dep:anyhow"]
 nras = ["dep:jsonwebtoken"]
 
 [dependencies]
+# The universal engine (spec/UNIVERSAL.md): pure verification of TDX, SEV-SNP and Nitro evidence.
+tee-attest-core = { path = "core" }
+
 # Transport. reqwest 0.13 is the line dcap-qvl uses, so there is one HTTP stack and one rustls.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }

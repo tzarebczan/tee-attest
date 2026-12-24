@@ -1,0 +1,22 @@
+# Copy to wrangler.toml and deploy with: npx wrangler deploy
+name = "tee-attest-router"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# The engine is one WebAssembly module, imported by @tzarebczan/tee-attest-wasm/workerd.
+[[rules]]
+type = "CompiledWasm"
+globs = ["**/*.wasm"]
+fallthrough = true
+
+# Optional: a KV namespace, so the collateral cache outlives an isolate.
+# [[kv_namespaces]]
+# binding = "COLLATERAL"
+# id = "<namespace id>"
+
+# [vars]
+# ALLOW_ORIGIN = "*"
+# RECEIPT_ISSUER = "https://router.example"
+
+# The receipt key is a secret, never a var:
+#   npx wrangler secret put RECEIPT_KEY

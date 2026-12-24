@@ -30,6 +30,53 @@ Providers: **NEAR AI Cloud** and **Venice** (both dstack on Intel TDX + NVIDIA G
 Others plug in through one adapter; see [`spec/PROVIDERS.md`](spec/PROVIDERS.md) for
 what is checked per provider, the known gaps, and the candidates.
 
+## Any TEE, any provider, any runtime (preview)
+
+Under and beside the inference client sits a second layer, with its own contract
+([`spec/UNIVERSAL.md`](spec/UNIVERSAL.md)): **is this hardware evidence genuine, and is it
+bound to what I expect?** One engine answers it for Intel TDX, AMD SEV-SNP and AWS Nitro
+evidence from any provider. The engine is a pure function (no network, no clock): bytes,
+collateral, policy and the time go in, a verdict with every check comes out.
+
+| | what | status |
+|---|---|---|
+| [`rust/core`](rust/README.md#universal-engine-tee_attestuniversal) | `tee-attest-core`: the engine. RustCrypto crates and `dcap-qvl`, no `unsafe`, builds for `wasm32-unknown-unknown` | engine |
+| [`wasm/`](wasm/README.md) | `@tzarebczan/tee-attest-wasm`: that engine as one WebAssembly module with no imports, for browsers, Cloudflare Workers, Node, Deno and Bun, with a worker pool for batches | build of the engine |
+| [`js/`](js/README.md#universal-engine) | `universal` in `@tzarebczan/tee-attest`: a second implementation in TypeScript that must agree with the engine verdict for verdict | port |
+| [`router/`](router/README.md) | `@tzarebczan/tee-attest-router`: an HTTP API on any fetch runtime that verifies, and fetches and caches Intel and AMD collateral so that clients do not hit vendor rate limits; optional signed receipts | surface |
+| [`mcp/`](mcp/README.md) | `tee-attest-mcp`: a Model Context Protocol server (stdio and HTTP) so an agent can verify an enclave, sandbox or endpoint before it sends secrets | surface |
+| [`python/`](python/README.md), [`go/universal`](go/README.md) | `tee_attest.universal` (on `wasmtime`) and the Go module `go/universal` (on `wazero`, no cgo): hosts of the same WebAssembly module | hosts of the engine |
+
+Providers, as adapters over the same engine: `near`, `venice`, `phala-dstack`, `gcp-cvm`
+(TDX and SEV-SNP), `aws-nitro`, `tank`, `sandbox`, `custom`, and any a host registers as
+data. [`spec/PROVIDERS.md`](spec/PROVIDERS.md) says which were tested with genuine evidence
+and which only with synthetic evidence so far.
+
+```js
+import { Engine } from "@tzarebczan/tee-attest-wasm";
+
+const engine = await Engine.load();
+const verdict = engine.verify({
+  provider: "gcp-cvm",
+  evidence: { snp: { report, cert_table: `base64:${auxblob}` } },
+  expect: { report_data: whatMyProtocolBinds },
+  policy: { measurements: { allow: [{ measurement: launchDigest }] } },
+});
+if (!verdict.ok) throw new Error(verdict.result);   // verdict.checks says which check failed
+```
+
+What it holds to, and tests: nothing a provider says about itself is believed; a check that
+cannot be made fails; a request cannot set the time or the trust roots; collateral and
+caches are untrusted, because every piece is signed by the vendor and re-verified; an engine
+failure is never a pass. The shared vectors in `spec/vectors/universal/` include a genuine
+AMD Milan report, genuine AWS Nitro documents and genuine TDX quotes, verified against the
+production roots, with tampered and forged variants of each.
+
+Not there yet (UNIVERSAL §13): NVIDIA GPU evidence inside the engine, ARM CCA, AMD
+revocation, evidence captured on Google Cloud, Phala Cloud and Tank Machines themselves, and
+none of the new packages is published to a registry. The RustCrypto elliptic-curve crates the
+engine uses have not been independently audited; UNIVERSAL §13 lists what has and has not.
+
 Extracted from earlier private projects, then generalised. MIT licensed (see `LICENSE`);
 the `nearai-v3` codec is ported from `@nearai/inference-sdk` (MIT, NEAR).
 
@@ -151,8 +198,12 @@ limits it found are in SPEC §13.
 ## Layout
 
 ```
-spec/SPEC.md         the protocol every implementation follows
-spec/PROVIDERS.md    per-provider coverage, gaps, candidates
-spec/vectors/        shared conformance vectors (crypto + recorded live evidence)
-js/  python/  rust/  go/
+spec/SPEC.md               the inference-client protocol every language package follows
+spec/UNIVERSAL.md          the universal verifier: layers, request and verdict, bindings, surfaces
+spec/PROVIDERS.md          per-provider coverage, gaps, candidates
+spec/vectors/              shared conformance vectors (crypto + recorded live evidence)
+spec/vectors/universal/    universal vectors: genuine, synthetic and tampered evidence
+js/  python/  rust/  go/   the language packages (SPEC.md)
+rust/core/                 the universal engine
+wasm/  router/  mcp/       its WebAssembly build, HTTP router and MCP server
 ```

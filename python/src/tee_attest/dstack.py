@@ -64,7 +64,28 @@ def decode_event_log(value: Any) -> list[DstackEvent]:
         if imr is None or event_type is None or not _is_hex(digest) or not isinstance(name, str) or not _is_hex(payload):
             raise ValueError("an event in the log is malformed")
         events.append(DstackEvent(imr, event_type, strip0x(str(digest)), name, strip0x(str(payload))))
+    _unambiguous(events)
     return events
+
+
+# The names whose RTMR3 payloads are read as measured values.
+_MEASURED_EVENTS = ("compose-hash", "os-image-hash", "app-id")
+
+
+def _unambiguous(events: list[DstackEvent]) -> None:
+    """Refuse a log whose RTMR3 events can be read in two ways (SPEC §5.8).
+
+    An event is hashed as type ":" name ":" payload, so a name with a colon in it has the digest
+    of another name with another payload: such a log could be relabelled without changing RTMR3.
+    A second event for a value the verifier reads is refused too.
+    """
+    runtime = [event for event in events if event.imr == 3]
+    for event in runtime:
+        if ":" in event.event:
+            raise ValueError(f"the RTMR3 event name {event.event!r} contains a colon, so the log can be read in two ways")
+    for name in _MEASURED_EVENTS:
+        if sum(1 for event in runtime if event.event == name) > 1:
+            raise ValueError(f'the log has more than one RTMR3 event named "{name}"')
 
 
 def replay_rtmr3(events: list[DstackEvent]) -> str:
@@ -72,6 +93,7 @@ def replay_rtmr3(events: list[DstackEvent]) -> str:
 
     A logged digest that disagrees with the recomputed one raises ValueError; it is never trusted.
     """
+    _unambiguous(events)
     rtmr = bytes(48)
     for event in events:
         if event.imr != 3:

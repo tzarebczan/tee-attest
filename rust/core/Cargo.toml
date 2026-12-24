@@ -1,0 +1,34 @@
+[package]
+name = "tee-attest-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "The universal attestation verification engine of tee-attest: Intel TDX, AMD SEV-SNP and AWS Nitro evidence, workload bindings and provider adapters. Pure: no network, no clock, no randomness. Builds to wasm32-unknown-unknown."
+license = "MIT"
+publish = false
+
+[dependencies]
+# Intel DCAP with the RustCrypto backend only: no ring (C), no HTTP client.
+dcap-qvl = { version = "0.7.1", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+
+# Crypto: RustCrypto, the generation dcap-qvl uses (digest 0.11), so the wasm build carries one copy.
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "alloc"] }
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding"] }
+sha2 = { version = "0.11", default-features = false }
+sha3 = { version = "0.11", default-features = false }
+hkdf = { version = "0.13", default-features = false }
+signature = { version = "3", default-features = false }
+
+# X.509.
+x509-cert = { version = "0.3", default-features = false, features = ["pem", "std"] }
+der = { version = "0.8", default-features = false, features = ["std", "oid"] }
+spki = { version = "0.8", default-features = false, features = ["std"] }
+
+# Data.
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+hex = "0.4"
+base64 = "0.22"
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }

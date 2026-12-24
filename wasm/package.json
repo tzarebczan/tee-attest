@@ -1,0 +1,38 @@
+{
+  "name": "@tzarebczan/tee-attest-wasm",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Verify Intel TDX, AMD SEV-SNP and AWS Nitro attestation from any provider in a browser, a Worker or a server: the tee-attest engine as one WebAssembly module with no imports, with a worker pool for batches.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./js/index.d.ts",
+      "default": "./js/index.js"
+    },
+    "./workerd": {
+      "types": "./js/index.d.ts",
+      "default": "./js/workerd.js"
+    },
+    "./worker": "./js/worker.js",
+    "./tee_attest.wasm": "./pkg/tee_attest.wasm"
+  },
+  "files": [
+    "js",
+    "pkg",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.js",
+    "test:browser": "node e2e/browser.mjs",
+    "test:bun": "bun e2e/runtime.mjs",
+    "test:deno": "deno run --allow-read e2e/runtime.mjs",
+    "bench": "node bench.mjs",
+    "check": "node --test test/*.test.js"
+  }
+}

@@ -148,6 +148,12 @@ a policy naming one of them is refused at construction with `unsupported_request
    `0 ≤ imr ≤ 3` and `0 ≤ event_type < 2^32`; `digest` and `event_payload` are hex, an
    optional `0x` prefix ignored. `app_compose` must be a string; the empty string is
    valid and is hashed like any other.
+   A log whose RTMR3 events can be read in two ways is malformed: an event with `imr == 3`
+   whose name contains `:`, or more than one event with `imr == 3` named `compose-hash`,
+   `os-image-hash` or `app-id`. The digest joins type, name and payload with `:`, so
+   (`app-id`, `3a ‖ rest`) and (`app-id:`, `rest`) extend RTMR3 with the same value: without
+   this rule a guest that can emit events could relabel its log so that the only event
+   still named `app-id` is one it wrote itself.
 10. **gpu** (model only, when `policy.require_gpu` (default true) or a payload exists):
     the GPU evidence's `nonce` equals ours and NRAS passes (§4).
 11. **measurements** (enclaves that passed 1–10): see §6.
@@ -377,11 +383,22 @@ readers also accept the camelCase spellings written by early versions.
   facts Intel DCAP returned that day. Tests stub the quote verifier with those facts and
   the GPU verifier with a nonce comparison, then run every other check for real and expect
   all to pass; under a different nonce `nonce` must fail; with the `compose-hash` event's
-  payload edited (digest cleared), `rtmr3` must fail.
+  payload edited (digest cleared), `rtmr3` must fail; with the `key-provider` event cut at
+  the first `:` of its payload (same RTMR3), `rtmr3` and `compose` must fail.
 Regenerate with `js/e2e/record-vectors.ts --live` (needs API keys).
 
 ## 13. Known limits (not fixable in a client)
 
+- **The allow rules and pins of §6 do not pin the kernel.** `compose_hash` and
+  `os_image_hash` are written into RTMR3 by the guest's own kernel, and `mr_td` covers only
+  the firmware. A host that boots the genuine firmware with its own kernel and initrd can
+  replay the expected events and set MRCONFIGID, and passes a rule or pin on those three
+  values. The kernel and initrd are in `rtmr1` and `rtmr2` and the firmware's configuration
+  in `rtmr0`, which this version neither records nor pins. The universal engine
+  ([UNIVERSAL.md](UNIVERSAL.md) §7.2) refuses a rule on a guest-written value that does not
+  also pin `mr_td`, `rtmr0`, `rtmr1` and `rtmr2`; until this specification's pin record
+  grows those fields, verify a dstack enclave's measurements through that engine when the
+  host is in your threat model. Fixable here, by a version 3 pin record; not done.
 - **Venice `dstack-v1` does not bind the reply key.** The client key travels in a header
   the enclave does not authenticate, so a relay can substitute its own key and read the
   reply (and any prompt text the reply quotes). The request itself stays sealed. Use NEAR

@@ -1,0 +1,38 @@
+{
+  "name": "@tzarebczan/tee-attest-router",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Verify Intel TDX, AMD SEV-SNP and AWS Nitro attestation over HTTP: one fetch handler for Node and Cloudflare Workers that fetches and caches the vendor collateral the tee-attest engine asks for, and can sign a receipt for each verdict.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.js",
+    "./node": "./bin/node.mjs",
+    "./worker": "./worker.js"
+  },
+  "bin": {
+    "tee-attest-router": "./bin/serve.mjs"
+  },
+  "files": [
+    "src",
+    "bin",
+    "worker.js",
+    "wrangler.toml.example",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "node bin/serve.mjs",
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "check": "node --test --test-concurrency=1 test/*.test.js"
+  },
+  "dependencies": {
+    "@tzarebczan/tee-attest-wasm": "link:../wasm"
+  },
+  "devDependencies": {
+    "miniflare": "^5.20261217.1"
+  }
+}

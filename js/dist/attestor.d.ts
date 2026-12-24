@@ -52,7 +52,9 @@ export declare class Attestor {
     constructor(options?: AttestorOptions);
     receipt(receipt: Receipt): void;
     /** Verify now, with a fresh nonce. Resolves only when the gateway (if any) and at least one model enclave pass. Every attempt emits one receipt. */
-    attest(provider: Provider, model: string): Promise<Attestation>;
+    attest(provider: Provider, model: string, { signal }?: {
+        signal?: AbortSignal;
+    }): Promise<Attestation>;
     /** As `attest`, reusing a passing result younger than `ttlMs` (0: never reuse). Concurrent callers share one check. Rejections are never cached. */
     attestCached(provider: Provider, model: string, ttlMs: number): Promise<Attestation>;
     /** Forget cached results (e.g. after a reply failed its signature check). A check already running is not reused afterwards. */

@@ -86,10 +86,10 @@ export class Attestor {
   }
 
   /** Verify now, with a fresh nonce. Resolves only when the gateway (if any) and at least one model enclave pass. Every attempt emits one receipt. */
-  async attest(provider: Provider, model: string): Promise<Attestation> {
+  async attest(provider: Provider, model: string, { signal }: { signal?: AbortSignal } = {}): Promise<Attestation> {
     const nonce = freshNonce();
     try {
-      return await this.#attest(provider, model, nonce);
+      return await this.#attest(provider, model, nonce, signal);
     } catch (error) {
       if (!(error instanceof AttestationRejected)) {
         const code = (error as TeeError)?.code ?? "evidence_malformed";
@@ -101,8 +101,19 @@ export class Attestor {
     }
   }
 
-  async #attest(provider: Provider, model: string, nonce: string): Promise<Attestation> {
-    const evidence = await provider.fetchEvidence(model, nonce, this.#fetch);
+  async #attest(provider: Provider, model: string, nonce: string, signal?: AbortSignal): Promise<Attestation> {
+    const checkCancelled = () => {
+      if (signal?.aborted) throw new TeeError("network_error", "attestation cancelled", { retryable: true, cause: signal.reason });
+    };
+    checkCancelled();
+    const fetchEvidence: typeof fetch = signal
+      ? (input, init) => {
+          const other = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+          return this.#fetch(input, { ...init, signal: other ? AbortSignal.any([signal, other]) : signal });
+        }
+      : this.#fetch;
+    const evidence = await provider.fetchEvidence(model, nonce, fetchEvidence);
+    checkCancelled();
     const verify = (role: Role, raw: RawReport) =>
       verifyEnclave(
         raw,
@@ -118,6 +129,7 @@ export class Attestor {
     const passing = all.filter((e) => e.ok);
     // Read, judge and (on acceptance) write the pins as one step.
     return withPinLock(this.#pins, async () => {
+      checkCancelled();
       const judgement = await judgeMeasurements(this.#measurements, this.#pins, provider.id, model, passing);
       const judged = new Map(passing.map((e, i) => [e, judgement.verdicts[i] as { ok: boolean; detail: string }]));
       const withMeasurements = (e: VerifiedEnclave): VerifiedEnclave => {
@@ -143,6 +155,7 @@ export class Attestor {
         this.receipt({ kind: "attestation", at, ok, provider: provider.id, model, nonce, failures, report });
         throw new AttestationRejected(provider.id, model, failures, report, changed ? "measurements_changed" : "attestation_rejected");
       }
+      checkCancelled();
       await judgement.commit();
       this.receipt({ kind: "attestation", at, ok, provider: provider.id, model, nonce, failures: [], report });
       return deepFreeze({ ...summary, verifiedAt: at, trusted });

@@ -60,6 +60,49 @@ Gaps:
   GPU checks fail closed (`gpu` check fails with "not a pinned NVIDIA intermediate") until
   the pin list is updated (`nras.pinnedIntermediates`).
 
+## Universal engine providers (spec/UNIVERSAL.md)
+
+The sections above are about the confidential-inference client (SPEC.md): attest, pin, seal,
+check reply signatures. The universal engine answers a narrower question for more providers:
+is this hardware evidence genuine, and is it bound to what the caller expects? Its provider
+adapters (UNIVERSAL §9) and what each has actually been tested with, as of 2026-12-24:
+
+| Id | Hardware | Tested with | Status |
+|---|---|---|---|
+| `near` | TDX | genuine gateway and model enclave evidence recorded 2026-12-03, with Intel's collateral | supported |
+| `venice` | TDX | genuine model enclave evidence recorded 2026-12-03 | supported |
+| `aws-nitro` | Nitro | genuine AWS attestation documents (production mode and debug mode) against the pinned AWS root; synthetic and tampered documents | supported |
+| `custom` | TDX, SEV-SNP, Nitro | the genuine evidence of every kind, in the canonical shape | supported |
+| `phala-dstack` | TDX | genuine dstack evidence recorded from NEAR AI's dstack enclaves; **not** Phala Cloud's own endpoints | preview |
+| `gcp-cvm` | TDX, SEV-SNP | a genuine AMD Milan report and a genuine TDX quote of the same formats; **not** evidence captured on Google Cloud | preview |
+| `tank` | TDX, SEV-SNP | synthetic SEV-SNP evidence in the real format; **not** a Tank Machine on real hardware | preview |
+| `sandbox` | TDX, SEV-SNP, Nitro | synthetic evidence bound to real TLS 1.3 connections, including a relay in the middle; **not** a sandbox on real hardware | preview |
+
+Gaps of the engine as a whole (each adapter's own are listed by the `providers` operation):
+
+- **The `gpu` check is not judged.** NVIDIA's service needs a network call and the engine has
+  none. For `near` and `venice` model enclaves `gpu` fails unless the policy lists it as
+  optional. Use the `Attestor` (SPEC §4) when the GPU matters.
+- **One enclave per call.** `near` takes the gateway or one model enclave. The whole
+  attestation, pins and reply signatures are the `Attestor`'s.
+- **AMD revocation is not checked.** The CRL for AMD's intermediate is not fetched.
+- **No reference values are fetched.** Google's signed firmware endorsements, AMD ID blocks
+  and published image digests are not read: the caller pins measurements with an allow rule.
+  A request with no measurement policy fails the `measurements` check; `"any"` has to be
+  asked for and proves hardware, not software.
+- **`gcp-cvm` on a stock image** has no workload measurement below the firmware and kernel:
+  nothing extends RTMR3 (TDX) and the SNP launch measurement covers the firmware. Bind the
+  workload yourself (a measured image, or the report data).
+- **The vTPM path of Google's `go-tpm-tools`** (a TPM quote that carries the TEE report) is
+  not read. Pass the TEE report itself (`configfs-tsm` `outblob`, and `auxblob` for SEV-SNP).
+- **A browser page cannot use `channel/v1`**: `fetch` does not expose the TLS exporter. A
+  page can verify hardware and a nonce; binding to the channel needs a server runtime.
+- **The cryptography crates are not all independently audited** (UNIVERSAL §13).
+
+Unlike the dstack verifier's Intel collateral path noted above, the universal engine makes no
+outbound request at all: it has no network. A host fetches only the fixed Intel and AMD
+addresses the engine names.
+
 ## Candidates (not implemented)
 
 From the survey in the top-level README; endpoints confirmed from their open-source clients.
@@ -73,6 +116,10 @@ From the survey in the top-level README; endpoints confirmed from their open-sou
   encryption, `/e2e/invoke`. Needs a post-quantum codec.
 - **Privatemode**, **OpenSecret/Maple** (AWS Nitro): different hardware roots; out of scope
   for the dstack verifier.
+
+The universal engine now verifies the hardware evidence of all of these (SEV-SNP, TDX, Nitro)
+through `custom`. What each still needs to become a named adapter is its own report-data rule
+and evidence shape, and, for a full client, its encryption codec and receipt format.
 
 Adding a dstack-based provider is one adapter (see the README). A non-dstack provider
 needs a new evidence verifier behind the same check/report model.

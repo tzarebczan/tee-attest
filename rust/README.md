@@ -151,6 +151,40 @@ NEAR_API_KEY=... VENICE_API_KEY=... cargo run --example live
   `source()`; a TLS pin mismatch says `TLS_PIN_MISMATCH` and is not retryable.
 - `Debug` output of requests, responses and sessions never shows header values, bodies or keys.
 
+## Universal engine (`tee_attest::universal`)
+
+Hardware evidence from any provider, as a pure function: Intel TDX, AMD SEV-SNP and AWS Nitro
+([spec/UNIVERSAL.md](../spec/UNIVERSAL.md)). It lives in the `tee-attest-core` crate
+(`rust/core`), which has no async, no network and no clock, builds for
+`wasm32-unknown-unknown`, and is re-exported here.
+
+```rust
+use tee_attest::universal::{verify, Host, Request};
+
+let request: Request = serde_json::from_value(serde_json::json!({
+    "provider": "gcp-cvm",
+    "evidence": { "snp": { "report": report_hex, "cert_table": format!("base64:{auxblob_b64}") } },
+    "expect": { "report_data": expected_report_data_hex },
+    "policy": { "measurements": { "allow": [{ "measurement": launch_digest_hex }] } }
+}))?;
+let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+let verdict = verify(&request, &Host::at(now));
+if !verdict.ok {
+    // verdict.result says why in one word; verdict.checks lists every check.
+}
+```
+
+- The caller supplies the time (`Host::at(now)`): the engine has no clock.
+- It never fetches. A TDX quote without Intel's collateral, or an SEV-SNP report without
+  AMD's certificates, gives `result == "verifier_unavailable"` and `error.needs` with the exact
+  vendor URLs. Fetch them and call again with `request.collateral`, or use the
+  [router](../router/README.md).
+- `policy.measurements` has no default: leave it out and the `measurements` check fails.
+- `call_json(op, input)` is the same engine with JSON in and out, which is what the
+  WebAssembly package, the router and the MCP server use.
+
+`cargo test -p tee-attest-core` runs every shared vector of `spec/vectors/universal/`.
+
 ## Adding a provider
 
 Implement `providers::Provider`:

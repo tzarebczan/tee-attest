@@ -1,0 +1,203 @@
+// Types of the universal contract (spec/UNIVERSAL.md §2 and §3) and of this package.
+
+/** Binary values: hex (an optional 0x), or `base64:` and standard base64. Certificates may be PEM. */
+export type Binary = string;
+export type Hex = string;
+
+export type CheckName =
+  | "quote" | "tcb" | "no-debug" | "guest-policy" | "nonce" | "report-data" | "channel-binding" | "signer-binding" | "key-binding"
+  | "tls-observed" | "freshness" | "rtmr3" | "compose" | "gpu" | "measurements";
+
+export interface Check {
+  name: CheckName;
+  ok: boolean;
+  /** True when the check failed and the policy lists it as optional: reported, not rejecting. */
+  optional: boolean;
+  detail: string;
+}
+
+export interface Expect {
+  /** The caller's fresh nonce, 16 to 512 bytes. */
+  nonce?: Hex;
+  /** TDX and SEV-SNP: the exact report data, zero padded on the right to 64 bytes. */
+  report_data?: Hex;
+  /** Nitro: the exact user_data. */
+  user_data?: Hex;
+  public_key?: Hex;
+  /** The RFC 9266 exporter of the caller's own TLS connection, 32 bytes. */
+  tls_exporter?: Hex;
+  /** dstack gateways: SHA-256 of the TLS SubjectPublicKeyInfo the caller observed. */
+  tls_spki_sha256?: Hex;
+}
+
+export interface SnpTcb { bootloader?: number; tee?: number; snp?: number; microcode?: number; fmc?: number }
+
+export interface Policy {
+  /** Intel TCB statuses accepted. Default ["UpToDate"]. */
+  allowed_tcb_statuses?: string[];
+  /** Only tcb, rtmr3, compose and gpu may be optional. */
+  optional_checks?: ("tcb" | "rtmr3" | "compose" | "gpu")[];
+  /**
+   * Absent: the measurements check fails. "any" accepts any software on genuine hardware.
+   * A rule that names a value the guest or the host wrote (compose_hash, os_image_hash, app_id,
+   * mr_config_id, mr_owner, mr_owner_config; host_data, family_id, image_id) must also name
+   * what makes it mean something: mr_td, rtmr0, rtmr1 and rtmr2; or measurement, id_key_digest
+   * or author_key_digest.
+   */
+  measurements?: "any" | { allow: Record<string, Hex>[] };
+  require_gpu?: boolean;
+  /** Nitro only: the document may be at most this old. Refused for other hardware. */
+  max_age_seconds?: number;
+  tdx?: {
+    /** The lowest TCB evaluation number of Intel's collateral accepted (see facts.tcb_evaluation_data_number). */
+    min_tcb_evaluation_data_number?: number;
+  };
+  snp?: {
+    /** For one product: a minimum fmc fails on a processor that reports none. */
+    min_tcb?: SnpTcb;
+    allow_migration_agent?: boolean;
+    require_single_socket?: boolean;
+    min_guest_svn?: number;
+    max_vmpl?: number;
+    allowed_products?: ("Milan" | "Genoa" | "Turin")[];
+    allowed_signers?: ("vcek" | "vlek")[];
+  };
+}
+
+/**
+ * `bytes` fixes the length of an expected value. A rule may leave the length of only one
+ * nonce or public_key part open.
+ */
+export type BindingRule = { hash: "sha256" | "sha384" | "sha512" | "none"; parts: ({ utf8: string } | { hex: Hex } | { expect: "nonce" | "tls_exporter" | "public_key"; bytes?: number })[] };
+export type Binding = "raw" | "fields" | "channel/v1" | BindingRule;
+
+export interface Collateral {
+  /** Intel's collateral for a TDX quote, as dcap-qvl reads it. */
+  tdx?: Record<string, unknown>;
+  /** AMD certificates for an SEV-SNP report: PEM or binary, any order. */
+  snp_certs?: Binary[];
+}
+
+/** The canonical evidence shape of gcp-cvm, tank, sandbox and custom. Exactly one of tdx, snp, nitro. */
+export interface CanonicalEvidence {
+  tdx?: { quote: Binary };
+  snp?: { report: Binary; certs?: Binary[]; cert_table?: Binary; product?: "Milan" | "Genoa" | "Turin" };
+  nitro?: { document: Binary };
+  event_log?: unknown;
+  app_compose?: string;
+}
+
+export interface Request {
+  provider: string;
+  evidence: CanonicalEvidence | Record<string, unknown>;
+  expect?: Expect;
+  policy?: Policy;
+  binding?: Binding;
+  collateral?: Collateral;
+}
+
+export interface ProviderDescriptor {
+  id: string;
+  title?: string;
+  hardware: ("tdx" | "sev-snp" | "nitro")[];
+  binding: Binding;
+  dstack?: boolean;
+  gaps?: string[];
+}
+
+/** What the embedding application decides. Never taken from a request. */
+export interface Host {
+  /** Unix seconds. Defaults to this machine's clock. */
+  now?: number;
+  /** Roots in place of the production pins. A verdict under them says trust_anchors "custom". */
+  anchors?: { amd_ark_spki_sha256?: Hex[]; nitro_root_der_sha256?: Hex[]; intel_root_ca_der?: Hex };
+  providers?: ProviderDescriptor[];
+}
+
+export type ErrorCode = "evidence_malformed" | "unsupported_request" | "verifier_unavailable";
+
+/** Collateral a host must fetch before the evidence can be judged. The URLs are fixed vendor addresses. */
+export type Need =
+  | { kind: "intel-pcs-tdx"; fmspc: string; ca: string; urls: { pck_crl: string; tcb_info: string; qe_identity: string; root_ca_crl: string } }
+  | { kind: "amd-kds-vcek" | "amd-kds-chain"; product: string; url: string }
+  | { kind: "amd-vlek"; note: string };
+
+export interface Verdict {
+  /** True only when every check that is not optional passed. */
+  ok: boolean;
+  result: "ok" | "attestation_rejected" | "measurements_changed" | ErrorCode;
+  provider: string;
+  hardware?: "tdx" | "sev-snp" | "nitro";
+  binding?: string;
+  trust_anchors: "production" | "custom";
+  checks: Check[];
+  facts: Record<string, unknown>;
+  measurements: Record<string, string>;
+  error?: { code: ErrorCode; message: string; needs?: Need[] };
+  engine: { name: string; version: string };
+}
+
+export interface Inspection {
+  provider: string;
+  hardware: "tdx" | "sev-snp" | "nitro";
+  binding: string;
+  /** Always false: inspect verifies nothing. */
+  verified: false;
+  summary: Record<string, unknown>;
+  needs: Need[];
+  error?: { code: ErrorCode; message: string; needs?: Need[] };
+}
+
+export interface ProviderInfo {
+  id: string;
+  title: string;
+  status: "supported" | "preview";
+  hardware: string[];
+  evidence: string;
+  bindings: string[];
+  gaps: string[];
+  builtin: boolean;
+}
+
+export type EngineSource = WebAssembly.Module | BufferSource | Response | URL | string | Promise<WebAssembly.Module | BufferSource | Response>;
+
+export class EngineError extends Error {}
+
+export class Engine {
+  constructor(module: WebAssembly.Module, instance?: WebAssembly.Instance);
+  static load(source?: EngineSource): Promise<Engine>;
+  static fromModule(module: WebAssembly.Module): Engine;
+  readonly module: WebAssembly.Module;
+  callBytes(op: string, input: Uint8Array): string;
+  call(op: string, input?: unknown): any;
+  verify(request: Request, host?: Host): Verdict;
+  inspect(request: Request, host?: Host): Inspection;
+  providers(host?: Host): ProviderInfo[];
+  tls13Exporter(args: { hash: "sha256" | "sha384"; exporterMasterSecret: Hex; label?: string; context?: Hex; length?: number }): Hex;
+  version(): { engine: { name: string; version: string }; hardware: string[]; roots: Record<string, unknown> };
+}
+
+export type PoolMode = "workers" | "shared" | "inline";
+
+export class VerifierPool {
+  static create(options?: { size?: number; mode?: "auto" | PoolMode; source?: EngineSource; workerUrl?: URL | string }): Promise<VerifierPool>;
+  readonly mode: PoolMode;
+  readonly size: number;
+  verify(request: Request, host?: Host): Promise<Verdict>;
+  inspect(request: Request, host?: Host): Promise<Inspection>;
+  verifyBatch(calls: { request: Request; host?: Host }[], options?: { host?: Host; onResult?: (index: number, verdict: Verdict) => void }): Promise<Verdict[]>;
+  providers(host?: Host): ProviderInfo[];
+  close(): Promise<void>;
+}
+
+export function compile(source?: EngineSource): Promise<WebAssembly.Module>;
+export function hostAt(host?: Host): Host & { now: number };
+export function unavailable(request: unknown, message: string): Verdict;
+/**
+ * The verdict (`unsupported_request`) for a request that JSON would silently change, with an
+ * `undefined` or a number that is not finite somewhere in it; undefined for any other request.
+ * `verify` and the pool apply it themselves.
+ */
+export function refusal(request: unknown): Verdict | undefined;
+export const CHANNEL_BINDING_LABEL: "EXPORTER-Channel-Binding";
+export const CHANNEL_BINDING_LENGTH: 32;

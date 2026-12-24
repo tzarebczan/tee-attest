@@ -192,6 +192,18 @@ describe("measurements", () => {
     expect(seen).toEqual([false, true]);
   });
 
+  it("cancellation during measurement approval prevents a late pin commit", async () => {
+    const pins = memoryPins();
+    const controller = new AbortController();
+    const { server, attestor, receipts } = setup({}, { measurements: { pins, decide: () => {
+      controller.abort();
+      return true;
+    } } });
+    await expect(attestor.attest(server.provider, "m", { signal: controller.signal })).rejects.toMatchObject({ code: "network_error" });
+    expect(await pins.get("fake:model:m")).toBeUndefined();
+    expect(receipts).toMatchObject([{ kind: "attestation", ok: false }]);
+  });
+
   it("writes no pins for a rejected attestation", async () => {
     const pins = memoryPins();
     const { server, attestor } = setup({}, { measurements: { pins, decide: () => false } });

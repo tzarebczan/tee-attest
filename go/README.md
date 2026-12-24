@@ -154,10 +154,60 @@ type Provider interface {
 `GetJSON` and `AsReport` handle evidence fetching and error codes. `near.go` and
 `venice.go` are complete examples (about 100 lines each).
 
+## Universal engine (nested module)
+
+[`universal/`](universal/) answers a different question from the rest of this package: is
+this hardware evidence (Intel TDX, AMD SEV-SNP, AWS Nitro) genuine, and is it bound to what I
+expect? The contract is [`spec/UNIVERSAL.md`](../spec/UNIVERSAL.md). It hosts the WebAssembly
+module every other surface runs ([`wasm/`](../wasm/README.md)) with `wazero` (pure Go, no
+cgo), and passes the shared vectors in `spec/vectors/universal/`.
+
+It is a module of its own, so that this one gains no dependency:
+
+```sh
+go get github.com/tzarebczan/tee-attest/go/universal@<commit>
+```
+
+**The module file is not part of the Go module.** Read `tee_attest.wasm` from `wasm/pkg/` of
+this repository, or embed your own copy. It is the verifier: load it only from a place you
+trust as much as this package.
+
+```go
+wasm, err := os.ReadFile("tee_attest.wasm")
+if err != nil {
+	log.Fatal(err)
+}
+engine, err := universal.New(ctx, wasm) // refuses a module with imports or other exports
+if err != nil {
+	log.Fatal(err)
+}
+defer engine.Close(ctx)
+verdict, err := engine.Verify(ctx, request, nil) // request: the JSON of UNIVERSAL §2.1
+if err != nil {
+	log.Fatal(err) // the engine could not answer: not verified
+}
+fmt.Println(verdict.OK, verdict.Result, verdict.Checks)
+```
+
+- `Verify(ctx, request, host)` returns a `*Verdict` (UNIVERSAL §3) with the engine's JSON in
+  `Raw`. Bad evidence and a bad request are not errors: they are verdicts whose `OK` is false.
+- The time comes from you: `Host.Now` (Unix seconds); zero, or a nil host, means this
+  machine's clock. `Host` may also carry `Anchors` and `Providers` (UNIVERSAL §2.2). A request
+  can set none of them.
+- Also: `Inspect`, `Providers`, and `Call(ctx, op, input)` for the raw JSON interface
+  (`tls13_exporter`, `version`).
+- An error is always an `*universal.Error`: the module was refused, trapped, or answered
+  something that is not JSON or not a verdict. It is never a verdict. After a failure the
+  instance is replaced before the next call.
+- An `Engine` is safe for concurrent use: a mutex lets one call run at a time. For work in
+  parallel make one `Engine` per worker. A call that has started runs to its end; a context
+  that has already ended gets an error and no call.
+
 ## Tests
 
 ```sh
 go test ./...                                   # vectors + fake enclave/provider (httptest)
+(cd universal && go test ./...)                 # the universal engine: the shared vectors through wazero
 TEE_ATTEST_NETWORK=1 go test -run Network ./... # real Intel DCAP on the recorded quotes
 set -a; . /path/to/.env; set +a; go run ./cmd/live  # live NEAR + Venice (NEAR_API_KEY, VENICE_API_KEY)
 ```

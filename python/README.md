@@ -252,6 +252,64 @@ class Acme(Provider):
         return SignedText(exact=f"{model}:{request_hash}:{response_hash}")
 ```
 
+## Universal engine
+
+`tee_attest.universal` answers a different question from the rest of this package: is this
+hardware evidence (Intel TDX, AMD SEV-SNP, AWS Nitro) genuine, and is it bound to what I
+expect? The contract is [`spec/UNIVERSAL.md`](../spec/UNIVERSAL.md). It does not seal prompts
+or check reply signatures.
+
+It hosts the WebAssembly module every other surface runs ([`wasm/`](../wasm/README.md)) with
+`wasmtime`, and passes the shared vectors in `spec/vectors/universal/`. `wasmtime` is an
+optional extra, and importing `tee_attest` does not import it:
+
+```sh
+uv add "tee-attest[universal] @ git+https://github.com/tzarebczan/tee-attest.git@<commit>#subdirectory=python"
+```
+
+**The module file is not shipped inside the Python package yet.** Give `UniversalEngine` the
+path of `tee_attest.wasm` (it is in `wasm/pkg/` of this repository) or its bytes, or set
+`TEE_ATTEST_WASM`. From a checkout it is found without either. The module is the verifier:
+load it only from a place you trust as much as this package.
+
+```python
+from tee_attest.universal import UniversalEngine, UniversalEngineError
+
+engine = UniversalEngine("path/to/tee_attest.wasm")
+try:
+    verdict = engine.verify(
+        {
+            "provider": "aws-nitro",
+            "evidence": {"document": f"base64:{attestation_document_base64}"},
+            "expect": {"nonce": my_nonce_hex, "public_key": enclave_key_hex},
+            "policy": {"measurements": {"allow": [{"pcr0": pcr0, "pcr1": pcr1, "pcr2": pcr2}]}},
+        }
+    )
+except UniversalEngineError as error:  # the engine could not answer: not verified
+    raise SystemExit(f"not verified: {error}")
+if not verdict["ok"]:  # verdict["checks"] says which check failed
+    raise SystemExit(f"not verified: {verdict['result']}")
+```
+
+- `verify(request, host=None)` returns the verdict of UNIVERSAL §3 as a dict. Bad evidence
+  and a bad request do not raise: they are verdicts with `ok` false.
+- The time comes from you: `host["now"]` (Unix seconds), by default this machine's clock.
+  `host` may also carry `anchors` and `providers` (UNIVERSAL §2.2). A request can set none
+  of them.
+- The engine never fetches. When vendor collateral is missing the result is
+  `verifier_unavailable`, and `verdict["error"]["needs"]` lists what to fetch and pass as
+  `request["collateral"]`.
+- Also: `inspect(request, host=None)`, `providers(host=None)`,
+  `tls13_exporter(hash=..., exporter_master_secret=...)`, `version()`, and `call(op, input)`
+  for the raw JSON interface.
+- `UniversalEngineError` means the engine could not answer: the module is missing, has
+  imports or exports that are not the engine's, trapped, or answered something that is not
+  JSON or not a verdict. It is never a verdict. After a failure the instance is dropped and
+  the next call starts a clean one. A request that `json` cannot write (bytes, NaN) raises
+  `TypeError` or `ValueError` before the engine is called.
+- Calls on one engine run one at a time (a lock). For work in parallel give each thread its
+  own engine.
+
 ## Development
 
 ```sh

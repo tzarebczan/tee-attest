@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 )
 
 // Event is one dstack event-log entry.
@@ -66,7 +67,36 @@ func DecodeEventLog(raw json.RawMessage) ([]Event, error) {
 		e.EventType = uint32(typ)
 		events = append(events, e)
 	}
+	if err := unambiguous(events); err != nil {
+		return nil, err
+	}
 	return events, nil
+}
+
+// measuredEvents are the names whose RTMR3 payloads are read as measured values.
+var measuredEvents = []string{"compose-hash", "os-image-hash", "app-id"}
+
+// unambiguous refuses a log whose RTMR3 events can be read in two ways (SPEC §5.8). An event
+// is hashed as type ":" name ":" payload, so a name with a colon in it has the digest of
+// another name with another payload: such a log could be relabelled without changing RTMR3.
+// A second event for a value the verifier reads is refused too.
+func unambiguous(events []Event) error {
+	seen := map[string]int{}
+	for _, e := range events {
+		if e.IMR != 3 {
+			continue
+		}
+		if strings.Contains(e.Event, ":") {
+			return fmt.Errorf("the RTMR3 event name %q contains a colon, so the log can be read in two ways", e.Event)
+		}
+		seen[e.Event]++
+	}
+	for _, name := range measuredEvents {
+		if seen[name] > 1 {
+			return fmt.Errorf("the log has more than one RTMR3 event named %q", name)
+		}
+	}
+	return nil
 }
 
 // jsonInteger reads a JSON number with no fractional part (1.0 is integral; 1.5 is not)
@@ -107,6 +137,9 @@ func unmarshalString(raw json.RawMessage, into *string) bool {
 // ReplayRTMR3 recomputes RTMR3 from the log. Every digest is recomputed; a logged digest
 // that disagrees is an error, never trusted.
 func ReplayRTMR3(events []Event) (string, error) {
+	if err := unambiguous(events); err != nil {
+		return "", err
+	}
 	rtmr := make([]byte, 48)
 	for _, e := range events {
 		if e.IMR != 3 {

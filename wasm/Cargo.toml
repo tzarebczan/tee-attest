@@ -1,0 +1,25 @@
+[package]
+name = "tee-attest-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "tee-attest-core as one WebAssembly module with no imports: JSON in, JSON out. The engine of @tzarebczan/tee-attest-wasm."
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+tee-attest-core = { path = "../rust/core" }
+
+[profile.release]
+# Size over speed: about 30% smaller than opt-level 3, and only the P-384 paths are measurably slower.
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Its own workspace: the engine is built without the tokio crate's dependencies and features.
+[workspace]
