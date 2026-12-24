@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { decodeEventLog, replayRtmr3 } from "../src/dstack.ts";
 import { DEFAULT_POLICY, type RawReport, verifyEnclave } from "../src/enclave.ts";
 import { fromHex } from "../src/hex.ts";
 import type { Verifiers } from "../src/verifiers.ts";
@@ -47,7 +49,46 @@ describe.each(["live-venice.json", "live-near.json"])("recorded evidence %s", (f
       const e = await verifyEnclave(report, { role: c.role, nonce: vector.nonce }, fromFacts(c.quote_facts));
       expect(e.checks.find((x) => x.name === "rtmr3")?.ok).toBe(false);
     });
+    it(`fails rtmr3 for the ${c.role} enclave when an event is relabelled without changing RTMR3`, async () => {
+      const report = structuredClone(c.report) as RawReport & { info: { tcb_info: { event_log: unknown } } };
+      type Event = { imr: number; event: string; event_payload: string; digest: string };
+      const raw = report.event_log ?? report.info.tcb_info.event_log;
+      const log = (typeof raw === "string" ? JSON.parse(raw) : raw) as Event[];
+      // An event is hashed as type ":" name ":" payload. The key-provider payload is JSON text:
+      // cut at its first colon, the same bytes read as a longer name and a shorter payload.
+      const target = log.find((e) => e.imr === 3 && e.event === "key-provider")!;
+      const payload = Buffer.from(target.event_payload, "hex");
+      const at = payload.indexOf(0x3a);
+      expect(at).toBeGreaterThan(0);
+      const relabelled = { event: `${target.event}:${payload.subarray(0, at).toString("utf8")}`, event_payload: payload.subarray(at + 1).toString("hex") };
+      expect(replayRtmr3(decodeEventLog(log))).toBe(c.expected.rtmr3);
+      // The digest does not see the cut: both readings extend RTMR3 with the same value.
+      const digest = (name: string, payloadHex: string) => createHash("sha384").update(Buffer.from([1, 0, 0, 8])).update(`:${name}:`).update(Buffer.from(payloadHex, "hex")).digest("hex");
+      expect(digest(relabelled.event, relabelled.event_payload)).toBe(digest(target.event, target.event_payload));
+      Object.assign(target, relabelled);
+      expect(() => decodeEventLog(log)).toThrow(/colon/);
+      if (report.event_log !== undefined) report.event_log = log;
+      else report.info.tcb_info.event_log = log;
+      const e = await verifyEnclave(report, { role: c.role, nonce: vector.nonce }, fromFacts(c.quote_facts));
+      expect(e.ok).toBe(false);
+      expect(e.checks.find((x) => x.name === "rtmr3")?.ok).toBe(false);
+      expect(e.checks.find((x) => x.name === "compose")?.ok).toBe(false);
+    });
   }
+});
+
+describe("an event log that can be read in two ways", () => {
+  const event = (name: string, payload: string) => ({ imr: 3, event_type: 0x08000001, digest: "", event: name, event_payload: payload });
+  it("is refused when two events carry one measured value", () => {
+    for (const name of ["app-id", "compose-hash", "os-image-hash"]) expect(() => decodeEventLog([event(name, "aa"), event(name, "bb")])).toThrow(/more than one/);
+    expect(decodeEventLog([event("instance-id", "aa"), event("instance-id", "bb")])).toHaveLength(2);
+  });
+  it("is refused when an RTMR3 event name has a colon, and only then", () => {
+    expect(() => decodeEventLog([event("app-id:", "aa")])).toThrow(/colon/);
+    expect(() => replayRtmr3([event("app-id:", "aa")])).toThrow(/colon/);
+    // The firmware's registers are not replayed from names: their events are left alone.
+    expect(decodeEventLog([{ ...event("a:b", "aa"), imr: 0 }])).toHaveLength(1);
+  });
 });
 
 describe("checks on a fake enclave", () => {

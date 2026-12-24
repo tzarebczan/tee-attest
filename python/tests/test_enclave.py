@@ -318,6 +318,38 @@ def test_event_log_rules_accept_integral_numbers_and_0x():
         decode_event_log("null")
 
 
+def test_event_log_that_reads_two_ways_is_refused():
+    """SPEC §5.8: an event is hashed as type ":" name ":" payload, so a colon in a name is ambiguous."""
+    import hashlib
+    import struct
+
+    from fake import _event
+    from tee_attest import decode_event_log, replay_rtmr3
+
+    def digest(name: str, payload: bytes) -> str:
+        return hashlib.sha384(struct.pack("<I", 0x08000001) + b":" + name.encode() + b":" + payload).hexdigest()
+
+    # ("app-id", 3a ‖ rest) and ("app-id:", rest) extend RTMR3 with the same value.
+    rest = bytes.fromhex("11" * 19)
+    assert digest("app-id", b":" + rest) == digest("app-id:", rest)
+    relabelled = _event("app-id:", rest.hex())
+    with pytest.raises(ValueError, match="colon"):
+        decode_event_log([relabelled])
+    # A caller that builds the events itself gets the same answer from the replay.
+    events = decode_event_log([_event("app-id", "3a" + rest.hex())])
+    events[0] = type(events[0])(events[0].imr, events[0].event_type, "", "app-id:", rest.hex())
+    with pytest.raises(ValueError, match="colon"):
+        replay_rtmr3(events)
+    for name in ("app-id", "compose-hash", "os-image-hash"):
+        with pytest.raises(ValueError, match="more than one"):
+            decode_event_log([_event(name, "aa"), _event(name, "bb")])
+    # Other names may repeat, and the firmware's registers are not read by name.
+    assert len(decode_event_log([_event("instance-id", "aa"), _event("instance-id", "bb")])) == 2
+    firmware = _event("a:b", "aa")
+    firmware["imr"] = 0
+    assert len(decode_event_log([firmware])) == 1
+
+
 async def test_empty_app_compose_is_hashed_like_any_other():
     enclave = FakeEnclave(compose="")
     e = await verify_enclave(enclave.report(NONCE), "model", NONCE, stub_verifiers())

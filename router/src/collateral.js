@@ -1,0 +1,551 @@
+// Vendor collateral for the engine: fetched from Intel and AMD, cached, shared between callers.
+//
+// Nothing here is trusted. Every piece is signed by its vendor, and the engine checks those
+// signatures against the roots it pins on every call. A cache entry or a relay that lies can
+// make a verification fail; it cannot make one pass. What it can do is hand out an older
+// answer that the vendor signed and that has not expired yet (a TCB info or a revocation list
+// from before an update): the times to live below bound that for an honest cache.
+//
+// Only Web APIs are used, so this runs in Node, in a Worker and in a browser.
+
+import { fromBase64, isObject, text, toBase64, toHex } from "./bytes.js";
+import { createMemoryStore } from "./store.js";
+
+/** The only hosts ever contacted, with the paths the engine's needs use on each. */
+const VENDORS = new Map([
+  ["api.trustedservices.intel.com", { vendor: "intel", paths: ["/sgx/certification/", "/tdx/certification/"] }],
+  ["certificates.trustedservices.intel.com", { vendor: "intel", paths: ["/IntelSGXRootCA.der"] }],
+  ["kdsintf.amd.com", { vendor: "amd", paths: ["/vcek/v1/", "/vlek/v1/"] }],
+]);
+
+export const VENDOR_HOSTS = Object.freeze([...VENDORS.keys()]);
+
+const DEFAULT_TTL = { amd: 30 * 24 * 3600, intel: 3600, negative: 60 };
+const DEFAULT_LIMITS = { perHost: 2, maxQueue: 256, cooldownSeconds: 30, maxCooldownSeconds: 600, timeoutMs: 15_000, maxResponseBytes: 1024 * 1024 };
+
+/** The response headers that carry a part of the collateral. Nothing else of a response is kept. */
+const KEPT_HEADERS = ["sgx-pck-crl-issuer-chain", "tcb-info-issuer-chain", "sgx-tcb-info-issuer-chain", "sgx-enclave-identity-issuer-chain"];
+
+const RETRYABLE = new Set(["rate_limited", "busy", "upstream"]);
+
+/**
+ * Why collateral could not be had. `code`:
+ *   not_allowed   a need names an address that is not a vendor's; nothing was fetched
+ *   rate_limited  the vendor asked for a pause; `retryAfterSeconds` says how long
+ *   busy          too many requests are already waiting for that vendor
+ *   upstream      the vendor could not be reached or answered with an error
+ *   not_found     the vendor has no such certificate or document
+ *   unfetchable   the need is for something no public service hands out (a VLEK certificate)
+ *   malformed     the vendor's answer is not in the shape its interface documents
+ */
+export class CollateralError extends Error {
+  /**
+   * @param {string} code
+   * @param {string} message
+   * @param {{ retryAfterSeconds?: number, host?: string }} [details]
+   */
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = "CollateralError";
+    this.code = code;
+    this.retryable = RETRYABLE.has(code);
+    this.retryAfterSeconds = details.retryAfterSeconds;
+    this.host = details.host;
+  }
+}
+
+/** The address of a need, if it is one this module may fetch. Throws before anything is sent. */
+function vendorUrl(value) {
+  const refuse = (why) => new CollateralError("not_allowed", `refusing to fetch collateral: ${why}`);
+  if (typeof value !== "string" || value.length > 2048) throw refuse("the address is not text");
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw refuse("the address is not a URL");
+  }
+  const rule = VENDORS.get(url.hostname);
+  if (url.protocol !== "https:") throw refuse("the address is not https");
+  if (!rule || url.port !== "" || url.username !== "" || url.password !== "") throw refuse(`${url.hostname} is not a vendor's collateral host`);
+  if (!rule.paths.some((prefix) => url.pathname.startsWith(prefix))) throw refuse(`${url.hostname} serves no collateral at that path`);
+  url.hash = "";
+  return url;
+}
+
+/** Seconds to stay away from a host that answered 429 or 503. `Retry-After` is seconds or an HTTP date. */
+function pauseSeconds(header, now, limits) {
+  let seconds = limits.cooldownSeconds;
+  if (typeof header === "string" && /^\s*\d+\s*$/.test(header)) seconds = Number(header);
+  else if (typeof header === "string" && !Number.isNaN(Date.parse(header))) seconds = Math.ceil(Date.parse(header) / 1000 - now);
+  return Math.min(Math.max(1, seconds), limits.maxCooldownSeconds);
+}
+
+/** Reject when `promise` has not settled after `ms`: a wait must never outlive its caller's patience. */
+function withDeadline(promise, ms, late) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(late()), ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * At most `max` requests to one host at a time; the rest wait in line.
+ *
+ * A turn is given up after `leaseMs` even if nobody returned it. On a Worker a request can be
+ * cancelled between two awaits, and then its `finally` never runs: without the lease one
+ * cancelled request would hold a turn for as long as the isolate lives.
+ */
+function createLimiter(max, maxQueue, leaseMs) {
+  /** @type {Map<string, { leases: Set<{ since: number }>, waiting: { grant: (release: () => void) => void }[] }>} */
+  const hosts = new Map();
+  const grant = (state) => {
+    const lease = { since: Date.now() };
+    state.leases.add(lease);
+    return () => {
+      if (!state.leases.delete(lease)) return;
+      state.waiting.shift()?.grant(grant(state));
+    };
+  };
+  return function acquire(host) {
+    let state = hosts.get(host);
+    if (!state) hosts.set(host, (state = { leases: new Set(), waiting: [] }));
+    for (const lease of state.leases) if (Date.now() - lease.since > leaseMs) state.leases.delete(lease);
+    if (state.leases.size < max) return Promise.resolve(grant(state));
+    if (state.waiting.length >= maxQueue) throw new CollateralError("busy", `too many requests are waiting for ${host}`, { retryAfterSeconds: 1, host });
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        grant: (release) => {
+          clearTimeout(timer);
+          resolve(release);
+        },
+      };
+      const timer = setTimeout(() => {
+        state.waiting = state.waiting.filter((other) => other !== waiter);
+        reject(new CollateralError("busy", `gave up waiting for a turn at ${host}`, { retryAfterSeconds: 1, host }));
+      }, leaseMs);
+      state.waiting.push(waiter);
+    });
+  };
+}
+
+/** Read a response body, giving up once it is larger than a vendor answer can be. */
+async function readBounded(response, limit, host) {
+  const reader = response.body?.getReader();
+  if (!reader) return new Uint8Array(0);
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel().catch(() => {});
+      throw new CollateralError("malformed", `${host} answered with more than ${limit} bytes`, { host });
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
+
+const WHITESPACE = " \t\r\n";
+
+function skipSpace(source, at) {
+  while (at < source.length && WHITESPACE.includes(source[at])) at++;
+  return at;
+}
+
+function stringEnd(source, at) {
+  if (source[at] !== '"') return -1;
+  for (let i = at + 1; i < source.length; i++) {
+    if (source[i] === "\\") i++;
+    else if (source[i] === '"') return i + 1;
+  }
+  return -1;
+}
+
+function valueEnd(source, at) {
+  if (source[at] === '"') return stringEnd(source, at);
+  if (source[at] !== "{" && source[at] !== "[") {
+    let i = at;
+    while (i < source.length && !",}]".includes(source[i]) && !WHITESPACE.includes(source[i])) i++;
+    return i;
+  }
+  let depth = 0;
+  for (let i = at; i < source.length; i++) {
+    const c = source[i];
+    if (c === '"') {
+      const end = stringEnd(source, i);
+      if (end < 0) return -1;
+      i = end - 1;
+    } else if (c === "{" || c === "[") depth++;
+    else if (c === "}" || c === "]") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+/** The text of one member's value in a JSON object, byte for byte as the sender wrote it. */
+function memberText(source, name) {
+  let at = skipSpace(source, 0);
+  if (source[at] !== "{") return undefined;
+  at = skipSpace(source, at + 1);
+  while (at < source.length && source[at] !== "}") {
+    const keyEnd = stringEnd(source, at);
+    if (keyEnd < 0) return undefined;
+    const key = source.slice(at, keyEnd);
+    at = skipSpace(source, keyEnd);
+    if (source[at] !== ":") return undefined;
+    const start = skipSpace(source, at + 1);
+    const end = valueEnd(source, start);
+    if (end < 0) return undefined;
+    if (key === JSON.stringify(name)) return source.slice(start, end);
+    at = skipSpace(source, end);
+    if (source[at] === ",") at = skipSpace(source, at + 1);
+  }
+  return undefined;
+}
+
+/**
+ * Intel answers `{ "<member>": {...}, "signature": "<hex>" }` and signs the member's bytes as
+ * it sent them. The member is therefore cut out of the answer, never parsed and written again:
+ * writing it again would only verify for as long as our JSON writer agrees with Intel's.
+ */
+function signedDocument(answer, member, what) {
+  const bad = (why) => new CollateralError("malformed", `Intel's ${what} ${why}`);
+  let source;
+  let parsed;
+  try {
+    source = text(answer.body);
+    parsed = JSON.parse(source);
+  } catch {
+    throw bad("is not JSON");
+  }
+  const inner = memberText(source, member);
+  const signature = parsed?.signature;
+  if (!isObject(parsed) || !isObject(parsed[member]) || inner === undefined) throw bad(`has no ${member}`);
+  if (JSON.stringify(JSON.parse(inner)) !== JSON.stringify(parsed[member])) throw bad(`names ${member} twice`);
+  if (typeof signature !== "string" || !/^([0-9a-fA-F]{2})+$/.test(signature)) throw bad("has no signature");
+  return { text: inner, signature: signature.toLowerCase(), nextUpdate: parsed[member].nextUpdate };
+}
+
+/** Intel sends each issuer chain as a URL-encoded PEM text in a response header. */
+function issuerChain(answer, names, what) {
+  const value = names.map((name) => answer.headers[name]).find((v) => typeof v === "string" && v !== "");
+  if (value === undefined) throw new CollateralError("malformed", `Intel's ${what} came without its issuer chain`);
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new CollateralError("malformed", `Intel's ${what} issuer chain is not URL-encoded text`);
+  }
+}
+
+/**
+ * @typedef {{ get(key: string): unknown, set(key: string, value: string, ttlSeconds: number): unknown }} Store
+ * @typedef {{ url: string, from: "cache" | "upstream" }} Source
+ * @typedef {{ tdx?: Record<string, string>, snp_certs?: string[] }} Collateral
+ */
+
+/**
+ * @param {{
+ *   fetch: typeof fetch,
+ *   store?: Store,
+ *   now?: () => number,
+ *   ttl?: { amd?: number, intel?: number, negative?: number },
+ *   limits?: { perHost?: number, maxQueue?: number, cooldownSeconds?: number, maxCooldownSeconds?: number, timeoutMs?: number, maxResponseBytes?: number },
+ * }} options `now` gives Unix seconds; the times to live are seconds.
+ */
+export function createCollateralSource(options) {
+  // Called as a plain function: a Worker's fetch refuses to run as a method of another object.
+  const doFetch = options?.fetch;
+  if (typeof doFetch !== "function") throw new TypeError("createCollateralSource needs the fetch to reach the vendors with");
+  const store = options.store ?? createMemoryStore();
+  const now = options.now ?? (() => Math.floor(Date.now() / 1000));
+  const ttl = { ...DEFAULT_TTL, ...options.ttl };
+  const limits = { ...DEFAULT_LIMITS, ...options.limits };
+  const acquire = createLimiter(limits.perHost, limits.maxQueue, limits.timeoutMs + 5000);
+
+  const counters = { hits: 0, misses: 0, coalesced: 0, rate_limited: 0, cooldown_fast_fails: 0, upstream_errors: 0, store_errors: 0 };
+  /** @type {Record<string, number>} */
+  const upstreamRequests = Object.fromEntries(VENDOR_HOSTS.map((host) => [host, 0]));
+  /** @type {Map<string, Promise<{ status: number, headers: Record<string, string>, body: Uint8Array }>>} */
+  const inflight = new Map();
+  /** @type {Map<string, number>} */
+  const coolingUntil = new Map();
+
+  function refuseWhileCooling(host) {
+    const left = (coolingUntil.get(host) ?? 0) - now();
+    if (left <= 0) return;
+    counters.cooldown_fast_fails++;
+    throw new CollateralError("rate_limited", `${host} asked for a pause; not asking it again for ${left} s`, { retryAfterSeconds: left, host });
+  }
+
+  async function read(key) {
+    let record;
+    try {
+      const stored = await store.get(key);
+      if (typeof stored !== "string") return undefined;
+      record = JSON.parse(stored);
+      // An entry that is not ours, or is past its time, is the same as no entry.
+      if (!isObject(record) || record.v !== 1 || typeof record.expires !== "number" || record.expires <= now()) return undefined;
+      if (record.status !== 200 && record.status !== 404) return undefined;
+      const headers = {};
+      for (const name of KEPT_HEADERS) if (typeof record.headers?.[name] === "string") headers[name] = record.headers[name];
+      return { status: record.status, headers, body: fromBase64(typeof record.body === "string" ? record.body : "") };
+    } catch {
+      counters.store_errors++;
+      return undefined;
+    }
+  }
+
+  async function write(key, answer, seconds) {
+    if (!(seconds > 0)) return;
+    const record = { v: 1, status: answer.status, headers: answer.headers, body: toBase64(answer.body), expires: now() + Math.floor(seconds) };
+    try {
+      await store.set(key, JSON.stringify(record), Math.floor(seconds));
+    } catch {
+      // A store that cannot write costs a fetch next time, not this answer.
+      counters.store_errors++;
+    }
+  }
+
+  /** How long an answer may be reused: AMD's certificates never change; Intel's documents say when they do. */
+  function lifetime(url, answer) {
+    if (VENDORS.get(url.hostname).vendor === "amd") return ttl.amd;
+    let nextUpdate;
+    try {
+      const parsed = JSON.parse(text(answer.body));
+      nextUpdate = Date.parse((parsed.tcbInfo ?? parsed.enclaveIdentity)?.nextUpdate) / 1000;
+    } catch {
+      // The revocation lists are binary; for them the time to live alone applies.
+    }
+    return Number.isFinite(nextUpdate) ? Math.min(ttl.intel, nextUpdate - now()) : ttl.intel;
+  }
+
+  async function fromUpstream(url) {
+    const host = url.hostname;
+    refuseWhileCooling(host);
+    const release = await acquire(host);
+    try {
+      // The pause may have been asked for while this request waited for its turn.
+      refuseWhileCooling(host);
+      upstreamRequests[host]++;
+      let response;
+      try {
+        // "manual", then refusing every redirect below: Workers do not offer redirect: "error".
+        response = await doFetch(url.href, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(limits.timeoutMs) });
+      } catch {
+        counters.upstream_errors++;
+        throw new CollateralError("upstream", `could not reach ${host}`, { host });
+      }
+      const status = response.status;
+      if (status === 429 || status === 503) {
+        const seconds = pauseSeconds(response.headers.get("retry-after"), now(), limits);
+        coolingUntil.set(host, now() + seconds);
+        counters.rate_limited++;
+        await response.body?.cancel().catch(() => {});
+        throw new CollateralError("rate_limited", `${host} answered HTTP ${status} and asked for a pause of ${seconds} s`, { retryAfterSeconds: seconds, host });
+      }
+      if (status === 404) {
+        await response.body?.cancel().catch(() => {});
+        const answer = { status: 404, headers: {}, body: new Uint8Array(0) };
+        await write(url.href, answer, ttl.negative);
+        return answer;
+      }
+      if (status !== 200 || response.redirected) {
+        counters.upstream_errors++;
+        await response.body?.cancel().catch(() => {});
+        const what = response.redirected || response.type === "opaqueredirect" || (status >= 300 && status < 400) ? "a redirect, which is not followed" : `HTTP ${status}`;
+        throw new CollateralError("upstream", `${host} answered with ${what}`, { host });
+      }
+      let body;
+      try {
+        body = await readBounded(response, limits.maxResponseBytes, host);
+      } catch (error) {
+        counters.upstream_errors++;
+        throw error instanceof CollateralError ? error : new CollateralError("upstream", `the answer of ${host} broke off`, { host });
+      }
+      const headers = {};
+      for (const name of KEPT_HEADERS) {
+        const value = response.headers.get(name);
+        if (value !== null) headers[name] = value;
+      }
+      const answer = { status: 200, headers, body };
+      await write(url.href, answer, lifetime(url, answer));
+      return answer;
+    } finally {
+      release();
+    }
+  }
+
+  /** One vendor answer, from the cache, from a request already under way, or from the vendor. */
+  async function load(url) {
+    const key = url.href;
+    const join = async (flight) => {
+      counters.coalesced++;
+      // The request belongs to another caller. If that caller is cancelled it may never settle.
+      const late = () => new CollateralError("upstream", `gave up waiting for ${url.hostname}`, { host: url.hostname });
+      return { answer: await withDeadline(flight, limits.timeoutMs + 5000, late), from: /** @type {const} */ ("upstream") };
+    };
+    if (inflight.has(key)) return join(inflight.get(key));
+    const cached = await read(key);
+    if (cached) {
+      counters.hits++;
+      return { answer: cached, from: /** @type {const} */ ("cache") };
+    }
+    // Asked again: another caller may have started the request while the cache was read.
+    if (inflight.has(key)) return join(inflight.get(key));
+    counters.misses++;
+    const flight = fromUpstream(url).finally(() => inflight.delete(key));
+    inflight.set(key, flight);
+    return { answer: await flight, from: /** @type {const} */ ("upstream") };
+  }
+
+  async function intel(need, sources) {
+    if (!isObject(need.urls)) throw new CollateralError("unfetchable", "the quote does not name its platform, so Intel's collateral for it cannot be chosen");
+    const fetchOne = async (name, what) => {
+      const url = vendorUrl(need.urls[name]);
+      const { answer, from } = await load(url);
+      if (answer.status !== 200) throw new CollateralError("not_found", `Intel has no ${what} for this platform`);
+      sources.push({ url: url.href, from });
+      return answer;
+    };
+    const [pckCrl, tcb, qe, rootCrl] = await Promise.all([
+      fetchOne("pck_crl", "PCK revocation list"),
+      fetchOne("tcb_info", "TCB info"),
+      fetchOne("qe_identity", "QE identity"),
+      fetchOne("root_ca_crl", "root revocation list"),
+    ]);
+    const tcbInfo = signedDocument(tcb, "tcbInfo", "TCB info");
+    const qeIdentity = signedDocument(qe, "enclaveIdentity", "QE identity");
+    // The object dcap-qvl reads (QuoteCollateralV3). The PCK certificate chain is left out:
+    // the engine reads it from the quote.
+    return {
+      pck_crl_issuer_chain: issuerChain(pckCrl, ["sgx-pck-crl-issuer-chain"], "PCK revocation list"),
+      root_ca_crl: toHex(rootCrl.body),
+      pck_crl: toHex(pckCrl.body),
+      tcb_info_issuer_chain: issuerChain(tcb, ["tcb-info-issuer-chain", "sgx-tcb-info-issuer-chain"], "TCB info"),
+      tcb_info: tcbInfo.text,
+      tcb_info_signature: tcbInfo.signature,
+      qe_identity_issuer_chain: issuerChain(qe, ["sgx-enclave-identity-issuer-chain"], "QE identity"),
+      qe_identity: qeIdentity.text,
+      qe_identity_signature: qeIdentity.signature,
+    };
+  }
+
+  const pemOrDer = (body) => {
+    const head = String.fromCharCode(...body.subarray(0, 10));
+    return head === "-----BEGIN" ? text(body) : `base64:${toBase64(body)}`;
+  };
+
+  /**
+   * AMD: a version 2 report does not name its processor, so the engine lists one VCEK address
+   * per product that could have made it. Only the right product has a certificate for the chip.
+   */
+  async function amd(needs, sources) {
+    const leaves = needs.filter((need) => need.kind === "amd-kds-vcek").map((need) => ({ product: need.product, url: vendorUrl(need.url) }));
+    const chains = needs.filter((need) => need.kind === "amd-kds-chain").map((need) => ({ product: need.product, url: vendorUrl(need.url) }));
+    const chainOf = async ({ url }) => {
+      const { answer, from } = await load(url);
+      if (answer.status !== 200) return undefined;
+      let pem;
+      try {
+        pem = text(answer.body);
+      } catch {
+        pem = "";
+      }
+      if (!pem.includes("-----BEGIN CERTIFICATE-----")) throw new CollateralError("malformed", "AMD's certificate chain is not PEM text");
+      sources.push({ url: url.href, from });
+      return pem;
+    };
+
+    if (leaves.length === 0) {
+      // The VCEK came with the evidence. With several products possible, each chain is a
+      // candidate; the engine accepts only the one that signed the VCEK.
+      const found = [];
+      for (const chain of chains) {
+        const pem = await chainOf(chain);
+        if (pem !== undefined) found.push({ snp_certs: [pem] });
+      }
+      if (found.length === 0) throw new CollateralError("not_found", "AMD has no certificate chain for this report");
+      return { collateral: found[0], alternatives: found.slice(1) };
+    }
+
+    let failure;
+    for (const leaf of leaves) {
+      let loaded;
+      try {
+        loaded = await load(leaf.url);
+      } catch (error) {
+        // While AMD asks for a pause no other candidate would be asked either.
+        if (!(error instanceof CollateralError) || error.code !== "upstream") throw error;
+        failure ??= error;
+        continue;
+      }
+      if (loaded.answer.status !== 200) continue;
+      sources.push({ url: leaf.url.href, from: loaded.from });
+      const certs = [pemOrDer(loaded.answer.body)];
+      const chain = chains.find((candidate) => candidate.product === leaf.product);
+      if (chain) {
+        const pem = await chainOf(chain);
+        if (pem === undefined) throw new CollateralError("not_found", `AMD has no ${leaf.product} certificate chain`);
+        certs.push(pem);
+      }
+      return { collateral: { snp_certs: certs }, alternatives: [] };
+    }
+    throw failure ?? new CollateralError("not_found", "AMD has no VCEK certificate for this report's chip and TCB");
+  }
+
+  return {
+    /**
+     * Fetch what the engine listed in a verdict's `error.needs` (or an inspection's `needs`).
+     * Every address is checked before the first request is sent.
+     *
+     * `alternatives` is only filled when a report's VCEK came without AMD's chain and the
+     * report does not name its processor: one collateral per further product to try.
+     *
+     * @param {unknown} needs
+     * @returns {Promise<{ collateral: Collateral, sources: Source[], alternatives: Collateral[] }>}
+     */
+    async forNeeds(needs) {
+      if (!Array.isArray(needs) || needs.some((need) => !isObject(need))) throw new CollateralError("malformed", "needs must be the list the engine gave");
+      const kinds = new Set(["intel-pcs-tdx", "amd-kds-vcek", "amd-kds-chain", "amd-vlek"]);
+      for (const need of needs) {
+        if (!kinds.has(need.kind)) throw new CollateralError("unfetchable", "the engine asked for a kind of collateral this router does not know");
+        if (need.kind === "intel-pcs-tdx" && isObject(need.urls)) for (const name of ["pck_crl", "tcb_info", "qe_identity", "root_ca_crl"]) vendorUrl(need.urls[name]);
+        if (need.kind === "amd-kds-vcek" || need.kind === "amd-kds-chain") vendorUrl(need.url);
+      }
+      if (needs.some((need) => need.kind === "amd-vlek")) {
+        throw new CollateralError("unfetchable", "a VLEK certificate comes from the cloud provider with the evidence; AMD does not hand it out");
+      }
+      /** @type {Source[]} */
+      const sources = [];
+      /** @type {Collateral} */
+      const collateral = {};
+      /** @type {Collateral[]} */
+      let alternatives = [];
+      const intelNeed = needs.find((need) => need.kind === "intel-pcs-tdx");
+      if (intelNeed) collateral.tdx = await intel(intelNeed, sources);
+      const amdNeeds = needs.filter((need) => need.kind === "amd-kds-vcek" || need.kind === "amd-kds-chain");
+      if (amdNeeds.length > 0) {
+        const found = await amd(amdNeeds, sources);
+        collateral.snp_certs = found.collateral.snp_certs;
+        alternatives = found.alternatives;
+      }
+      return { collateral, sources, alternatives };
+    },
+
+    /** Counters since this source was made. `upstream_requests` counts the requests sent, per host. */
+    stats() {
+      return { ...counters, upstream_requests: { ...upstreamRequests } };
+    },
+  };
+}

@@ -3,12 +3,28 @@ import { sha256, sha384 } from "@noble/hashes/sha2.js";
 import { concat, fromHex, toHex, utf8 } from "./hex.js";
 const isHex = (value) => /^(0x)?([0-9a-fA-F]{2})*$/.test(value);
 const unhex = (value) => value.replace(/^0x/, "").toLowerCase();
-/** Decode and validate an event log (SPEC §5.8): an array; integer imr 0..3 and event_type 0..2^32-1; hex digest and payload. */
+/** The names whose RTMR3 payloads are read as measured values. */
+const MEASURED_EVENTS = ["compose-hash", "os-image-hash", "app-id"];
+/**
+ * An RTMR3 event is hashed as type ":" name ":" payload, so a name with a colon in it has the
+ * digest of another name with another payload: such a log could be relabelled without changing
+ * RTMR3. It is refused, and so is a second event for a value the verifier reads (SPEC §5.8).
+ */
+function unambiguous(events) {
+    const runtime = events.filter((e) => e.imr === 3);
+    const colon = runtime.find((e) => e.event.includes(":"));
+    if (colon)
+        throw new Error(`the RTMR3 event name ${JSON.stringify(colon.event)} contains a colon, so the log can be read in two ways`);
+    for (const name of MEASURED_EVENTS)
+        if (runtime.filter((e) => e.event === name).length > 1)
+            throw new Error(`the log has more than one RTMR3 event named "${name}"`);
+}
+/** Decode and validate an event log (SPEC §5.8): an array; integer imr 0..3 and event_type 0..2^32-1; hex digest and payload; RTMR3 names without a colon; one event per measured value. */
 export function decodeEventLog(value) {
     const list = typeof value === "string" ? JSON.parse(value) : value;
     if (!Array.isArray(list))
         throw new Error("the event log is not a list");
-    return list.map((item) => {
+    const events = list.map((item) => {
         const e = item;
         if (!Number.isInteger(e.imr) ||
             e.imr < 0 ||
@@ -24,6 +40,8 @@ export function decodeEventLog(value) {
             throw new Error("an event in the log is malformed");
         return { imr: e.imr, event_type: e.event_type, digest: unhex(e.digest), event: e.event, event_payload: unhex(e.event_payload) };
     });
+    unambiguous(events);
+    return events;
 }
 /**
  * dstack extends RTMR3 with sha384(type_le32 ":" name ":" payload) for each
@@ -31,6 +49,7 @@ export function decodeEventLog(value) {
  * is an error, never trusted.
  */
 export function replayRtmr3(events) {
+    unambiguous(events);
     let rtmr = new Uint8Array(48);
     for (const event of events) {
         if (event.imr !== 3)

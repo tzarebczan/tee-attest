@@ -1,0 +1,3 @@
+# workerd's install script only checks its binary, which comes as a package of its own.
+allowBuilds:
+  workerd: false

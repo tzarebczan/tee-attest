@@ -15,3 +15,4 @@ export * from "./toolcalls.ts";
 export * from "./transport.ts";
 export * from "./verifiers.ts";
 export { attestationProxy } from "./proxy.ts";
+export * as universal from "./universal/index.ts";

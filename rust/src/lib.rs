@@ -53,6 +53,12 @@ pub mod sse;
 pub mod tls;
 pub mod verifiers;
 
+/// The universal engine (spec/UNIVERSAL.md): Intel TDX, AMD SEV-SNP and AWS Nitro evidence from
+/// any provider, as one pure function of bytes, collateral, policy and the host's time. It has
+/// no network and no clock, and is the code the WebAssembly package is built from. Collateral
+/// it reports as needed is fetched by the caller, or by the router (router/).
+pub use tee_attest_core as universal;
+
 pub use attestor::{Attestation, Attestor, AttestorOptions, Binding, Receipt, ReceiptSink, format_attestation};
 pub use client::{
     AttestMode, AttestedClient, ClientOptions, OnUnverified, Reply, ReplyProof, RequiredBinding, SignatureMode, Stats,

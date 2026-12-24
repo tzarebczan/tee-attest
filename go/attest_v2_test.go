@@ -4,8 +4,11 @@ package teeattest
 
 import (
 	"context"
+	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -254,6 +257,33 @@ func TestEventLogRules(t *testing.T) {
 		if ok(bad) {
 			t.Errorf("accepted %s", bad)
 		}
+	}
+	// A log that can be read in two ways: an event is hashed as type ":" name ":" payload, so
+	// ("app-id", 3a ‖ rest) and ("app-id:", rest) extend RTMR3 with the same value.
+	named := func(imr int, name, payload string) string {
+		return fmt.Sprintf(`{"imr":%d,"event_type":134217729,"digest":"","event":%q,"event_payload":%q}`, imr, name, payload)
+	}
+	rest := strings.Repeat("11", 19)
+	plain := must(ReplayRTMR3(must(DecodeEventLog(json.RawMessage("[" + named(3, "app-id", "3a"+rest) + "]")))))
+	if _, err := DecodeEventLog(json.RawMessage("[" + named(3, "app-id:", rest) + "]")); err == nil || !strings.Contains(err.Error(), "colon") {
+		t.Fatalf("a colon in an RTMR3 event name was accepted: %v", err)
+	}
+	if _, err := ReplayRTMR3([]Event{{IMR: 3, EventType: 134217729, Event: "app-id:", EventPayload: rest}}); err == nil {
+		t.Fatal("ReplayRTMR3 replayed a relabelled event")
+	}
+	// Without the rule the relabelled event gives the same register: that is what makes it an attack.
+	relabelled := sha512.Sum384(append(append([]byte{1, 0, 0, 8}, []byte(":app-id::")...), must(hex.DecodeString(rest))...))
+	blind := sha512.Sum384(append(make([]byte, 48), relabelled[:]...))
+	if hex.EncodeToString(blind[:]) != plain {
+		t.Fatal("the two readings should extend RTMR3 with the same value")
+	}
+	for _, name := range []string{"app-id", "compose-hash", "os-image-hash"} {
+		if ok("[" + named(3, name, "aa") + "," + named(3, name, "bb") + "]") {
+			t.Errorf("accepted two %s events", name)
+		}
+	}
+	if !ok("["+named(3, "instance-id", "aa")+","+named(3, "instance-id", "bb")+"]") || !ok("["+named(0, "a:b", "aa")+"]") {
+		t.Error("refused a log that reads only one way")
 	}
 	// Fractional values are never truncated: imr 3.5 is not imr 3.
 	events := must(DecodeEventLog(json.RawMessage(entry("3.0", "1"))))

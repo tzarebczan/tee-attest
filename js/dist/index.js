@@ -14,4 +14,5 @@ export * from "./toolcalls.js";
 export * from "./transport.js";
 export * from "./verifiers.js";
 export { attestationProxy } from "./proxy.js";
+export * as universal from "./universal/index.js";
 //# sourceMappingURL=index.js.map

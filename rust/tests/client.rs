@@ -322,6 +322,18 @@ struct Gate {
     open: Semaphore,
 }
 
+/// Take one from the counter unless it is zero.
+fn take_one(counter: &AtomicUsize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    while current > 0 {
+        match counter.compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(seen) => current = seen,
+        }
+    }
+    false
+}
+
 impl Gate {
     fn new(skip: usize, hold: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -332,10 +344,7 @@ impl Gate {
         })
     }
     async fn pass(&self) {
-        if self.skip.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
-            return;
-        }
-        if self.hold.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_err() {
+        if take_one(&self.skip) || !take_one(&self.hold) {
             return;
         }
         self.entered.send_modify(|n| *n += 1);
