@@ -333,7 +333,7 @@ export function createCollateralSource(options) {
     return Number.isFinite(nextUpdate) ? Math.min(ttl.intel, nextUpdate - now()) : ttl.intel;
   }
 
-  async function fromUpstream(url) {
+  async function fromUpstream(url, isCurrent) {
     const host = url.hostname;
     refuseWhileCooling(host);
     const release = await acquire(host);
@@ -362,7 +362,7 @@ export function createCollateralSource(options) {
       if (status === 404) {
         await response.body?.cancel().catch(() => {});
         const answer = { status: 404, headers: {}, body: new Uint8Array(0) };
-        await write(url.href, answer, ttl.negative);
+        if (isCurrent()) await write(url.href, answer, ttl.negative);
         return answer;
       }
       if (status !== 200 || response.redirected) {
@@ -384,7 +384,7 @@ export function createCollateralSource(options) {
         if (value !== null) headers[name] = value;
       }
       const answer = { status: 200, headers, body };
-      await write(url.href, answer, lifetime(url, answer));
+      if (isCurrent()) await write(url.href, answer, lifetime(url, answer));
       return answer;
     } finally {
       release();
@@ -418,8 +418,9 @@ export function createCollateralSource(options) {
     pending = join();
     if (!pending) {
       counters.misses++;
-      const entry = { expiresAt: Date.now() + leaseMs, promise: withDeadline(fromUpstream(url), leaseMs, late) };
+      const entry = { expiresAt: Date.now() + leaseMs, promise: /** @type {any} */ (undefined) };
       inflight.set(key, entry);
+      entry.promise = withDeadline(fromUpstream(url, () => inflight.get(key) === entry && Date.now() < entry.expiresAt), leaseMs, late);
       pending = entry.promise.finally(() => {
         if (inflight.get(key) === entry) inflight.delete(key);
       });
