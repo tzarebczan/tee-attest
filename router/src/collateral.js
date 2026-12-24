@@ -8,7 +8,8 @@
 //
 // Only Web APIs are used, so this runs in Node, in a Worker and in a browser.
 
-import { fromBase64, isObject, text, toBase64, toHex } from "./bytes.js";
+import { fromBase64, isObject, sha256Hex, text, toBase64, toHex, utf8 } from "./bytes.js";
+import { plausibleBinary, rawContentType, rawTarget } from "./raw.js";
 import { createMemoryStore } from "./store.js";
 
 /** The only hosts ever contacted, with the paths the engine's needs use on each. */
@@ -26,6 +27,8 @@ const DEFAULT_LIMITS = { perHost: 2, maxQueue: 256, cooldownSeconds: 30, maxCool
 /** The response headers that carry a part of the collateral. Nothing else of a response is kept. */
 const KEPT_HEADERS = ["sgx-pck-crl-issuer-chain", "tcb-info-issuer-chain", "sgx-tcb-info-issuer-chain", "sgx-enclave-identity-issuer-chain"];
 
+const keptHeaders = (raw) => raw ? ["content-type", ...(raw.issuers ?? [])] : KEPT_HEADERS;
+
 const RETRYABLE = new Set(["rate_limited", "busy", "upstream"]);
 
 /**
@@ -42,7 +45,7 @@ export class CollateralError extends Error {
   /**
    * @param {string} code
    * @param {string} message
-   * @param {{ retryAfterSeconds?: number, host?: string }} [details]
+   * @param {{ retryAfterSeconds?: number, host?: string, status?: number }} [details]
    */
   constructor(code, message, details = {}) {
     super(message);
@@ -51,6 +54,7 @@ export class CollateralError extends Error {
     this.retryable = RETRYABLE.has(code);
     this.retryAfterSeconds = details.retryAfterSeconds;
     this.host = details.host;
+    this.status = details.status;
   }
 }
 
@@ -234,7 +238,7 @@ function signedDocument(answer, member, what) {
   if (!isObject(parsed) || !isObject(parsed[member]) || inner === undefined) throw bad(`has no ${member}`);
   if (JSON.stringify(JSON.parse(inner)) !== JSON.stringify(parsed[member])) throw bad(`names ${member} twice`);
   if (typeof signature !== "string" || !/^([0-9a-fA-F]{2})+$/.test(signature)) throw bad("has no signature");
-  return { text: inner, signature: signature.toLowerCase(), nextUpdate: parsed[member].nextUpdate };
+  return { text: inner, signature: signature.toLowerCase(), document: parsed[member] };
 }
 
 /** Intel sends each issuer chain as a URL-encoded PEM text in a response header. */
@@ -271,6 +275,7 @@ export function createCollateralSource(options) {
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   const ttl = { ...DEFAULT_TTL, ...options.ttl };
   const limits = { ...DEFAULT_LIMITS, ...options.limits };
+  const rawLimit = Math.min(512 * 1024, limits.maxResponseBytes);
   const leaseMs = limits.timeoutMs + 5000;
   const acquire = createLimiter(limits.perHost, limits.maxQueue, leaseMs);
   // A slow store costs a cache miss, never the vendor answer or an unbounded wait.
@@ -291,18 +296,55 @@ export function createCollateralSource(options) {
     throw new CollateralError("rate_limited", `${host} asked for a pause; not asking it again for ${left} s`, { retryAfterSeconds: left, host });
   }
 
-  async function read(key) {
+  // Validate both vendor and stored answers. The raw route has no engine step after this.
+  function checkRaw(answer, raw) {
+    const { body, headers } = answer;
+    const bad = new CollateralError("malformed", "unexpected vendor collateral");
+    if (!body.length || body.length > rawLimit) throw bad;
+    headers["content-type"] = rawContentType(headers["content-type"], raw.format);
+    const at = now();
+    let deadline = Infinity;
+    try {
+      if (raw.issuers) {
+        const present = raw.issuers.filter((name) => headers[name] !== undefined);
+        if (!present.length) throw bad;
+        for (const name of present) {
+          const chain = issuerChain(answer, [name], raw.format);
+          const begin = chain.indexOf("-----BEGIN CERTIFICATE-----");
+          if (/[^ -~]/.test(headers[name]) || begin < 0 || chain.indexOf("-----END CERTIFICATE-----", begin) < 0) throw bad;
+        }
+      }
+      if (raw.format === "tcbInfo" || raw.format === "enclaveIdentity") {
+        const { document, signature } = signedDocument(answer, raw.format, raw.format);
+        if (!Number.isInteger(document.version) || document.version < 1 || signature.length < 128) throw bad;
+        if (typeof document.issueDate !== "string" || !Number.isFinite(Date.parse(document.issueDate))) throw bad;
+        deadline = Date.parse(document.nextUpdate) / 1000;
+        if (typeof document.nextUpdate !== "string" || !(deadline > at)) throw bad;
+      } else if (!plausibleBinary(body, raw.format)) throw bad;
+    } catch {
+      throw bad;
+    }
+    answer.expires = Math.min(answer.expires ?? Infinity, deadline, at + raw.ttl);
+    answer.staleUntil = Math.min(answer.expires + raw.stale, deadline);
+  }
+
+  async function read(key, raw) {
     let record;
     try {
       const stored = await cacheOperation(store.get(key));
       if (typeof stored !== "string") return undefined;
       record = JSON.parse(stored);
       // An entry that is not ours, or is past its time, is the same as no entry.
-      if (!isObject(record) || record.v !== 1 || typeof record.expires !== "number" || record.expires <= now()) return undefined;
+      if (!isObject(record) || record.v !== 1 || !Number.isFinite(record.expires)) return undefined;
       if (record.status !== 200 && record.status !== 404) return undefined;
+      const stale = raw && record.status === 200 ? raw.stale : 0;
+      if (record.expires + stale <= now()) return undefined;
       const headers = {};
-      for (const name of KEPT_HEADERS) if (typeof record.headers?.[name] === "string") headers[name] = record.headers[name];
-      return { status: record.status, headers, body: fromBase64(typeof record.body === "string" ? record.body : "") };
+      for (const name of keptHeaders(raw)) if (typeof record.headers?.[name] === "string") headers[name] = record.headers[name];
+      if (raw && record.body?.length > 4 * Math.ceil(rawLimit / 3)) return undefined;
+      const answer = { status: record.status, headers, body: fromBase64(typeof record.body === "string" ? record.body : ""), expires: record.expires };
+      if (raw && answer.status === 200) checkRaw(answer, raw);
+      return answer;
     } catch {
       counters.store_errors++;
       return undefined;
@@ -311,9 +353,13 @@ export function createCollateralSource(options) {
 
   async function write(key, answer, seconds) {
     if (!(seconds > 0)) return;
-    const record = { v: 1, status: answer.status, headers: answer.headers, body: toBase64(answer.body), expires: now() + Math.floor(seconds) };
+    const at = now();
+    const expires = answer.expires ?? at + Math.floor(seconds);
+    const record = { v: 1, status: answer.status, headers: answer.headers, body: toBase64(answer.body), expires };
+    // KV must retain the entry past its fresh lifetime for a bounded stale fallback.
+    const retain = (answer.staleUntil ?? expires) - at;
     try {
-      await cacheOperation(store.set(key, JSON.stringify(record), Math.floor(seconds)));
+      await cacheOperation(store.set(key, JSON.stringify(record), Math.floor(retain)));
     } catch {
       // A store that cannot write costs a fetch next time, not this answer.
       counters.store_errors++;
@@ -333,7 +379,7 @@ export function createCollateralSource(options) {
     return Number.isFinite(nextUpdate) ? Math.min(ttl.intel, nextUpdate - now()) : ttl.intel;
   }
 
-  async function fromUpstream(url, isCurrent) {
+  async function fromUpstream(url, isCurrent, key, raw) {
     const host = url.hostname;
     refuseWhileCooling(host);
     const release = await acquire(host);
@@ -362,29 +408,41 @@ export function createCollateralSource(options) {
       if (status === 404) {
         await response.body?.cancel().catch(() => {});
         const answer = { status: 404, headers: {}, body: new Uint8Array(0) };
-        if (isCurrent()) await write(url.href, answer, ttl.negative);
+        if (isCurrent()) await write(key, answer, ttl.negative);
         return answer;
       }
       if (status !== 200 || response.redirected) {
         counters.upstream_errors++;
         await response.body?.cancel().catch(() => {});
         const what = response.redirected || response.type === "opaqueredirect" || (status >= 300 && status < 400) ? "a redirect, which is not followed" : `HTTP ${status}`;
-        throw new CollateralError("upstream", `${host} answered with ${what}`, { host });
+        throw new CollateralError("upstream", `${host} answered with ${what}`, { host, status });
       }
       let body;
       try {
-        body = await readBounded(response, limits.maxResponseBytes, host);
+        body = await readBounded(response, raw ? rawLimit : limits.maxResponseBytes, host);
       } catch (error) {
         counters.upstream_errors++;
         throw error instanceof CollateralError ? error : new CollateralError("upstream", `the answer of ${host} broke off`, { host });
       }
       const headers = {};
-      for (const name of KEPT_HEADERS) {
+      for (const name of keptHeaders(raw)) {
         const value = response.headers.get(name);
         if (value !== null) headers[name] = value;
       }
       const answer = { status: 200, headers, body };
-      if (isCurrent()) await write(url.href, answer, lifetime(url, answer));
+      if (raw) {
+        try {
+          const length = response.headers.get("content-length");
+          if (length !== null && !response.headers.has("content-encoding") && Number(length) !== body.length) {
+            throw new CollateralError("malformed", "incomplete vendor collateral");
+          }
+          checkRaw(answer, raw);
+        } catch (error) {
+          counters.upstream_errors++;
+          throw error;
+        }
+      }
+      if (isCurrent()) await write(key, answer, raw ? answer.expires - now() : lifetime(url, answer));
       return answer;
     } finally {
       release();
@@ -392,8 +450,9 @@ export function createCollateralSource(options) {
   }
 
   /** One vendor answer, from the cache, from a request already under way, or from the vendor. */
-  async function load(url) {
-    const key = url.href;
+  async function load(url, raw) {
+    // Keep the raw policy separate from engine answers. PCK URLs can exceed KV's key limit.
+    const key = raw ? `raw:${await sha256Hex(utf8(url.href))}` : url.href;
     const late = () => new CollateralError("upstream", `gave up waiting for ${url.hostname}`, { host: url.hostname });
     // A cancelled Worker's timers and finally may never run. Check the lease here too.
     const join = () => {
@@ -409,8 +468,8 @@ export function createCollateralSource(options) {
     };
     let pending = join();
     if (pending) return { answer: await pending, from: /** @type {const} */ ("upstream") };
-    const cached = await read(key);
-    if (cached) {
+    const cached = await read(key, raw);
+    if (cached && (!raw || cached.expires > now())) {
       counters.hits++;
       return { answer: cached, from: /** @type {const} */ ("cache") };
     }
@@ -420,7 +479,15 @@ export function createCollateralSource(options) {
       counters.misses++;
       const entry = { expiresAt: Date.now() + leaseMs, promise: /** @type {any} */ (undefined) };
       inflight.set(key, entry);
-      entry.promise = withDeadline(fromUpstream(url, () => inflight.get(key) === entry && Date.now() < entry.expiresAt), leaseMs, late);
+      const isCurrent = () => inflight.get(key) === entry && Date.now() < entry.expiresAt;
+      const refresh = fromUpstream(url, isCurrent, key, raw).catch((error) => {
+        if (cached?.staleUntil > now() && (error.code === "rate_limited" || error.status >= 500)) {
+          counters.hits++;
+          return cached;
+        }
+        throw error;
+      });
+      entry.promise = withDeadline(refresh, leaseMs, late);
       pending = entry.promise.finally(() => {
         if (inflight.get(key) === entry) inflight.delete(key);
       });
@@ -524,6 +591,18 @@ export function createCollateralSource(options) {
   }
 
   return {
+    /** The original signed bytes for one public, strictly allowlisted vendor URL. */
+    async raw(value) {
+      const target = rawTarget(value);
+      if (!target) throw new CollateralError("not_allowed", "expected an allowlisted vendor collateral URL");
+      const vendor = VENDORS.get(target.url.hostname).vendor;
+      target.ttl = Math.min(target.ttl, ttl[vendor]);
+      const { answer } = await load(target.url, target);
+      if (answer.status !== 200) throw new CollateralError("not_found", "no such vendor collateral");
+      const left = Math.floor(answer.expires - now());
+      return { body: answer.body, headers: answer.headers, cacheControl: left > 0 ? `public, max-age=${left}` : "no-store" };
+    },
+
     /**
      * Fetch what the engine listed in a verdict's `error.needs` (or an inspection's `needs`).
      * Every address is checked before the first request is sent.
