@@ -49,7 +49,7 @@ function stillUnavailable(verdict, error) {
  * @param {{
  *   engine?: import("@tzarebczan/tee-attest-wasm").Engine,
  *   pool?: import("@tzarebczan/tee-attest-wasm").VerifierPool,
- *   collateral?: { forNeeds(needs: unknown): Promise<{ collateral: object, sources: { url: string, from: string }[], alternatives?: object[] }>, stats?: () => object },
+ *   collateral?: { forNeeds(needs: unknown): Promise<{ collateral: object, sources: { url: string, from: string }[], alternatives?: object[], cooldownError?: CollateralError }>, stats?: () => object },
  *   host?: HostOptions,
  *   now?: () => number,
  * }} options One of `engine` and `pool`; with both, the pool verifies. Without `collateral`
@@ -122,6 +122,8 @@ export function createVerifier(options) {
           const next = await call("verify", withCollateral(request, other), host);
           if (quotePassed(next)) return done(next, origin, fetched.sources);
         }
+        // The missing chain could be the one that signed this VCEK.
+        if (fetched.cooldownError) return done(stillUnavailable(first, fetched.cooldownError), "none");
       }
       return done(verdict, origin, fetched.sources);
     },
@@ -141,7 +143,8 @@ export function createVerifier(options) {
       if (needs.length === 0) return answer;
       if (!collateral) return { ...answer, error: { code: "verifier_unavailable", message: "this verifier has no collateral source" } };
       try {
-        return { ...answer, ...(await collateral.forNeeds(needs)) };
+        const { collateral: fetched, sources, alternatives = [] } = await collateral.forNeeds(needs);
+        return { ...answer, collateral: fetched, sources, alternatives };
       } catch (error) {
         const failed = stillUnavailable({ error: { code: "verifier_unavailable", message: "the collateral could not be fetched" } }, error);
         return { ...answer, error: { ...failed.error, message: failed.error.collateral_error.message } };

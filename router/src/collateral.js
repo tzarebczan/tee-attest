@@ -456,7 +456,7 @@ export function createCollateralSource(options) {
     }
   }
 
-  async function lookup(url, raw, isCurrent) {
+  async function lookup(url, raw, isCurrent, cacheOnly) {
     // Keep the raw policy separate from engine answers. PCK URLs can exceed KV's key limit.
     const key = raw ? `raw:${await sha256Hex(utf8(url.href))}` : url.href;
     const cached = await read(key, raw);
@@ -464,6 +464,7 @@ export function createCollateralSource(options) {
       counters.hits++;
       return { answer: cached, from: /** @type {const} */ ("cache") };
     }
+    if (cacheOnly) return undefined;
     counters.misses++;
     try {
       const answer = await fromUpstream(url, isCurrent, key, raw);
@@ -476,8 +477,9 @@ export function createCollateralSource(options) {
   }
 
   /** Share the cache lookup, any refresh and its write under one lease per canonical URL. */
-  function load(url, raw) {
-    const key = raw ? `raw:${url.href}` : url.href;
+  function load(url, raw, cacheOnly = false) {
+    // A cache-only miss must never suppress a normal caller's refresh.
+    const key = cacheOnly ? `cache:${url.href}` : raw ? `raw:${url.href}` : url.href;
     const late = () => new CollateralError("upstream", `gave up waiting for ${url.hostname}`, { host: url.hostname });
     // A cancelled Worker's timers and finally may never run. Check the lease here too.
     const pending = inflight.get(key);
@@ -489,7 +491,7 @@ export function createCollateralSource(options) {
 
     // Defer all I/O until the complete entry is visible to other callers.
     const isCurrent = () => inflight.get(key) === entry && Date.now() < entry.expiresAt;
-    const work = Promise.resolve().then(() => lookup(url, raw, isCurrent));
+    const work = Promise.resolve().then(() => lookup(url, raw, isCurrent, cacheOnly));
     const entry = { expiresAt: at + leaseMs, promise: withDeadline(work, leaseMs, late) };
     inflight.set(key, entry);
     return entry.promise.finally(() => {
@@ -544,12 +546,7 @@ export function createCollateralSource(options) {
     let cooldown;
     const loadCandidate = async (url) => {
       // After the first cooldown error, only fresh entries can complete a candidate.
-      if (cooldown) {
-        const answer = await read(url.href);
-        if (!answer || answer.expires <= now()) return undefined;
-        counters.hits++;
-        return { answer, from: "cache" };
-      }
+      if (cooldown) return load(url, undefined, true);
       try {
         return await load(url);
       } catch (error) {
@@ -582,7 +579,7 @@ export function createCollateralSource(options) {
         found.push({ snp_certs: [loaded.pem] });
       }
       if (found.length === 0) throw cooldown ?? new CollateralError("not_found", "AMD has no certificate chain for this report");
-      return { collateral: found[0], alternatives: found.slice(1) };
+      return { collateral: found[0], alternatives: found.slice(1), ...(cooldown && { cooldownError: cooldown }) };
     }
 
     let failure;
@@ -635,9 +632,10 @@ export function createCollateralSource(options) {
      *
      * `alternatives` is only filled when a report's VCEK came without AMD's chain and the
      * report does not name its processor: one collateral per further product to try.
+     * `cooldownError` means the candidate list is incomplete if none of the chains verify.
      *
      * @param {unknown} needs
-     * @returns {Promise<{ collateral: Collateral, sources: Source[], alternatives: Collateral[] }>}
+     * @returns {Promise<{ collateral: Collateral, sources: Source[], alternatives: Collateral[], cooldownError?: CollateralError }>}
      */
     async forNeeds(needs) {
       if (!Array.isArray(needs) || needs.some((need) => !isObject(need))) throw new CollateralError("malformed", "needs must be the list the engine gave");
@@ -654,17 +652,14 @@ export function createCollateralSource(options) {
       const sources = [];
       /** @type {Collateral} */
       const collateral = {};
-      /** @type {Collateral[]} */
-      let alternatives = [];
       const intelNeed = needs.find((need) => need.kind === "intel-pcs-tdx");
       if (intelNeed) collateral.tdx = await intel(intelNeed, sources);
       const amdNeeds = needs.filter((need) => need.kind === "amd-kds-vcek" || need.kind === "amd-kds-chain");
       if (amdNeeds.length > 0) {
         const found = await amd(amdNeeds, sources);
-        collateral.snp_certs = found.collateral.snp_certs;
-        alternatives = found.alternatives;
+        return { ...found, collateral: { ...collateral, ...found.collateral }, sources };
       }
-      return { collateral, sources, alternatives };
+      return { collateral, sources, alternatives: [] };
     },
 
     /** Counters since this source was made. `upstream_requests` counts the requests sent, per host. */

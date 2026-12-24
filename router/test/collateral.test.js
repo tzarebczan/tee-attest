@@ -186,6 +186,27 @@ test("AMD: a Milan 500 keeps its cooldown error when no cached candidate is usab
   assert.deepEqual(vendors.requests, [urls.vcek.Milan]);
 });
 
+test("AMD: ten callers during cooldown share one cache read per candidate chain", async () => {
+  const vendors = fakeVendors();
+  const needs = vector("snp.json", "real-milan-chain-missing").expect.needs;
+  const store = mapStore();
+  const reads = [];
+  store.get = (key) => {
+    reads.push(key);
+    return store.entries.get(key);
+  };
+  const source = createCollateralSource({ fetch: vendors.fetch, now: clockAt(MILAN_NOW), store });
+  await source.forNeeds(needs.filter((need) => need.product === "Genoa"));
+  vendors.answers.set(urls.chain.Milan, () => new Response(null, { status: 500 }));
+  await assert.rejects(source.forNeeds(needs.filter((need) => need.product === "Milan")), { code: "rate_limited" });
+  reads.length = 0;
+
+  const results = await Promise.all(Array.from({ length: 10 }, () => source.forNeeds(needs)));
+  assert.deepEqual(reads, [urls.chain.Milan, urls.chain.Genoa, urls.chain.Turin]);
+  for (const result of results) assert.deepEqual(result.sources, [{ url: urls.chain.Genoa, from: "cache" }]);
+  assert.deepEqual(vendors.requests, [urls.chain.Genoa, urls.chain.Milan]);
+});
+
 test("AMD: when only the chain is missing and the report names no product, every chain is a candidate", async () => {
   const vendors = fakeVendors();
   const source = createCollateralSource({ fetch: vendors.fetch, now: clockAt(MILAN_NOW) });
