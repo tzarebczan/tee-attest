@@ -13,16 +13,23 @@ const PCK = {
   pceid: /^[\da-f]{4}$/i,
 };
 
+const AMD_CERT = { ttl: 86400, stale: 7 * 86400 };
+const amdShared = (leaf) => (leaf === "crl" ? { format: "der", ttl: 300, stale: 3600 } : { ...AMD_CERT, format: "pem" });
+
 const routes = [
   {
     host: "kdsintf.amd.com",
     path: /^\/vcek\/v1\/(Milan|Genoa|Bergamo|Siena|Turin)\/([a-fA-F0-9]{16,128}|cert_chain|crl)$/,
     policy: ([, product, leaf]) => {
-      if (leaf === "crl") return { format: "der", ttl: 300, stale: 3600 };
-      const cert = { ttl: 86400, stale: 7 * 86400 };
-      if (leaf === "cert_chain") return { ...cert, format: "pem" };
-      return { ...cert, format: "der", query: AMD, requireAny: true, path: `/vcek/v1/${product}/${leaf.toLowerCase()}` };
+      if (leaf === "crl" || leaf === "cert_chain") return amdShared(leaf);
+      return { ...AMD_CERT, format: "der", query: AMD, requireAny: true, path: `/vcek/v1/${product}/${leaf.toLowerCase()}` };
     },
+  },
+  {
+    // AMD publishes a VLEK's chain and CRL, never the VLEK itself: that comes with the evidence.
+    host: "kdsintf.amd.com",
+    path: /^\/vlek\/v1\/(?:Milan|Genoa|Bergamo|Siena|Turin)\/(cert_chain|crl)$/,
+    policy: ([, leaf]) => amdShared(leaf),
   },
   {
     host: "api.trustedservices.intel.com",

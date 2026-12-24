@@ -10,6 +10,8 @@ const certs = "https://certificates.trustedservices.intel.com";
 const amd = "https://kdsintf.amd.com";
 const chip = `${amd}/vcek/v1/Turin/1249069ca70f0fad`;
 const vcek = `${chip}?blSPL=2&ucodeSPL=4`;
+const vlekChain = urls.chain.Milan.replace("vcek", "vlek");
+const vlekCrl = crl.replace("vcek", "vlek");
 export const issuer = encodeURIComponent(intel.collateral["near-gateway"].tcb_info_issuer_chain);
 const pck = `${pcs}/pckcert?qeid=abab&encrypted_ppid=${"a".repeat(768)}&cpusvn=${"0".repeat(32)}&pcesvn=0001&pceid=0000`;
 
@@ -19,6 +21,8 @@ export function rawVendors() {
   // Use recorded CRL framing for AMD too. Only shape and transport are checked here.
   answers.set(crl, answers.get(urls.intel.root_ca_crl));
   answers.set(vcek, answers.get(urls.vcek.Milan));
+  answers.set(vlekChain, answers.get(urls.chain.Milan));
+  answers.set(vlekCrl, answers.get(crl));
   const root = intel.collateral["near-gateway"].tcb_info_issuer_chain.split("-----END CERTIFICATE-----")[1].trim() + "\n-----END CERTIFICATE-----\n";
   const pem = `-----BEGIN X509 CRL-----\n${Buffer.from(intel.collateral["near-gateway"].root_ca_crl).toString("base64")}\n-----END X509 CRL-----\n`;
   answers.set(`${certs}/Intel_SGX_Provisioning_Certification_RootCA.pem`, () => new Response(root));
@@ -35,7 +39,7 @@ export function rawVendors() {
 }
 
 export const targets = [
-  urls.vcek.Milan, urls.chain.Milan, crl, vcek, ...Object.values(urls.intel),
+  urls.vcek.Milan, urls.chain.Milan, crl, vcek, vlekChain, vlekCrl, ...Object.values(urls.intel),
   `${pcs}/tcb?fmspc=00806f050000&update=early`, `${pcs}/pckcrl?ca=processor`, pck,
   `${certs}/Intel_SGX_Provisioning_Certification_RootCA.pem`, `${certs}/IntelSGXRootCA.crl`,
 ];
@@ -76,7 +80,8 @@ export async function checkRejected(get, vendors) {
     ...["example.org", "kdsintf.amd.com.example.org", "u:p@kdsintf.amd.com", "@kdsintf.amd.com",
       "kdsintf.amd.com:443", "kdsintf.amd.com:8443", "kdsintf.amd.com:", "kdsintf.amd.com."].map((host) => crl.replace("kdsintf.amd.com", host)),
     ...["../Milan/", "%2e%2E/Milan/", ".%2e/Milan/", "a/../", "./", "\\", "%5c", "%252e/", "\n"].map((part) => crl.replace("/crl", `/${part}crl`)),
-    crl + "#", crl + "#fragment", crl + "?", crl + "?a=b", crl + "/", crl.replace("vcek", "vlek"),
+    crl + "#", crl + "#fragment", crl + "?", crl + "?a=b", crl + "/", vcek.replace("vcek", "vlek"),
+    vlekCrl.replace("Milan", "Unknown"), vlekCrl + "?blSPL=2", vlekChain.replace("vlek", "VLEK"),
     crl.replace("Milan", "Unknown"), chip, chip + "?blSPL=01", chip + "?blSPL=256", chip + "?blSPL=-1",
     vcek + "&blSPL=1", vcek + "&a=b", vcek + "%26a=b", vcek + "&", vcek.replace("blSPL", "constructor"),
     pcs + "/tcb", pcs + "/tcb?fmspc=1234", urls.intel.tcb_info + "&fmspc=00806f050000",
