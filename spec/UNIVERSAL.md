@@ -648,6 +648,31 @@ there: `id_key_digest` without an ID block, `pcr8` of an image nobody signed, `p
 debug-mode enclave. Every guest without that thing has it. Beside a value that does count it is
 allowed.
 
+**Unified Kernel Image (UKI) exception on TDX (`policy.tdx.allow_zero_rtmr2_uki`).** When firmware
+boots a single UKI PE binary directly (such as GCP C3 Intel TDX with `dm-verity` and an embedded
+kernel command line), `rtmr1` measures the entire PE binary (kernel + initrd + cmdline + root hash)
+and `rtmr2` stays all zeros. A caller may opt in with `policy.tdx.allow_zero_rtmr2_uki: true`
+(default `false`). Even then, `mr_td`, `rtmr0` and `rtmr1` must remain pinned and non-zero, and
+`rtmr2` must still be **explicitly pinned** (to `"00…00"`) so a non-zero `rtmr2` from a two-stage
+boot or injected command line is rejected.
+
+### 8.4 TPM 2.0 measured-boot binding (`evidence.tpm` / `policy.tpm`)
+
+For AMD SEV-SNP (or Intel TDX / bare-metal) hosts where the firmware launch measurement does not
+cover the guest OS image or UKI directly, evidence may include `evidence.tpm`:
+`{ message, signature, ak_cert, cert_chain?, pcrs, event_log? }` from a TPM 2.0 resource manager
+(`/dev/tpmrm0`). The engine runs the `tpm` check (never optional):
+
+- `TPMS_ATTEST.qualifying_data` must equal `SHA-256(hardware_report_bytes)` (anti-splice binding).
+- `TPMT_SIGNATURE` (ECDSA P-256/SHA-256 or RSASSA/SHA-256) must verify under the AK certificate.
+- The AK chain must validate against `policy.tpm.root_ca_pem` (custom bare-metal OEM CA, marking
+  `trust_anchors: "custom"`), `policy.tpm.ak_spki_sha256` (direct pinned bare-metal AK key), or the
+  embedded Google Cloud EK/AK Root CA (GCP Shielded VM).
+- When `event_log` is provided (or `policy.tpm.require_event_log: true`), the TCG2 crypto-agile
+  (`Spec ID Event03`) log must replay cleanly against every quoted SHA-256 PCR (including
+  `StartupLocality` on PCR 0), and PCR 4 `EV_EFI_BOOT_SERVICES_APPLICATION` digests are checked
+  against `policy.tpm.expected_pcr4_boot_digest` when pinned.
+
 At least one rule must pin a guest of the hardware the evidence is for. Rules for other hardware
 may stand beside it, so that one policy serves several clouds: each names a measurement this
 hardware does not have and so never matches here (§7.2). A policy with only such rules is

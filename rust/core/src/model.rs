@@ -217,6 +217,13 @@ pub struct TdxPolicy {
     /// copy from before Intel's latest advisories gives the status of that day.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub min_tcb_evaluation_data_number: Option<u32>,
+    /// Allow an explicitly pinned all-zero `rtmr2` when pinning a Unified Kernel Image (UKI)
+    /// guest for `workload/v1`. On a UKI boot (e.g. GCP C3 `dm-verity` + UKI), `rtmr1` measures
+    /// the entire PE binary (kernel + initrd + embedded cmdline) and `rtmr2` stays zero; a
+    /// non-zero `rtmr2` from a two-stage boot is still rejected. `mr_td`, `rtmr0` and `rtmr1`
+    /// must remain pinned and non-zero, and `rtmr2` must still be explicitly present.
+    #[serde(default)]
+    pub allow_zero_rtmr2_uki: bool,
 }
 
 /// Which software is accepted (UNIVERSAL §7). There is no default: a request without it fails
@@ -390,11 +397,22 @@ const GUEST_PINS: [GuestPin; 3] = [
 ];
 
 impl GuestPin {
-    fn pins(&self, rule: &BTreeMap<String, String>) -> bool {
+    fn pins(&self, rule: &BTreeMap<String, String>, allow_zero_rtmr2_uki: bool) -> bool {
         // All zero is what the hardware reports for something that is not there (no ID block, no
         // signing certificate, nothing measured): it is shared by every guest without one.
-        let identifies =
-            |name: &&str| rule.get(*name).is_some_and(|value| value.strip_prefix("0x").unwrap_or(value).bytes().any(|b| b != b'0'));
+        // Exception (explicit opt-in only): on a UKI TDX boot, `rtmr1` measures the entire PE
+        // binary (kernel + initrd + embedded cmdline) and `rtmr2` is genuinely all zero.
+        let identifies = |name: &&str| {
+            rule.get(*name).is_some_and(|value| {
+                let hex = value.strip_prefix("0x").unwrap_or(value);
+                if allow_zero_rtmr2_uki && self.hardware == "tdx" && *name == "rtmr2" {
+                    // Must still be explicitly present so a non-zero rtmr2 from a two-stage boot fails.
+                    !hex.is_empty()
+                } else {
+                    hex.bytes().any(|b| b != b'0')
+                }
+            })
+        };
         self.all.iter().all(identifies) && (self.any.is_empty() || self.any.iter().any(identifies))
     }
 }
@@ -407,19 +425,20 @@ impl Policy {
     /// hardware may stand beside it (one policy for several clouds): it names a measurement this
     /// hardware does not have, so it never matches here.
     pub fn require_pinned_guest(&self, hardware: &str) -> Result<(), VerifyError> {
+        let uki = self.tdx.allow_zero_rtmr2_uki;
         let pinned = match &self.measurements {
             None => true,
             Some(MeasurementPolicy::Any) => false,
             Some(MeasurementPolicy::Allow(rules)) => {
-                rules.iter().all(|rule| GUEST_PINS.iter().any(|pin| pin.pins(rule)))
-                    && rules.iter().any(|rule| GUEST_PINS.iter().any(|pin| pin.hardware == hardware && pin.pins(rule)))
+                rules.iter().all(|rule| GUEST_PINS.iter().any(|pin| pin.pins(rule, uki)))
+                    && rules.iter().any(|rule| GUEST_PINS.iter().any(|pin| pin.hardware == hardware && pin.pins(rule, uki)))
             }
         };
         if pinned {
             return Ok(());
         }
         Err(VerifyError::unsupported(
-            "a workload digest is written by the guest, so it identifies a workload only in a guest that is pinned: every measurements.allow rule must name mr_td, rtmr0, rtmr1 and rtmr2 (TDX), measurement, id_key_digest or author_key_digest (SEV-SNP), or pcr0 or pcr8 (Nitro), with values that are not all zero (all zero means absent), and at least one rule must do so for the hardware of this evidence",
+            "a workload digest is written by the guest, so it identifies a workload only in a guest that is pinned: every measurements.allow rule must name mr_td, rtmr0, rtmr1 and rtmr2 (TDX; all-zero rtmr2 requires policy.tdx.allow_zero_rtmr2_uki: true and an explicit rtmr2 pin), measurement, id_key_digest or author_key_digest (SEV-SNP), or pcr0 or pcr8 (Nitro), with values that are not all zero (all zero means absent), and at least one rule must do so for the hardware of this evidence",
         ))
     }
 
