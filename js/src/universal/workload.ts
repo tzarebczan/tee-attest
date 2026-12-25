@@ -18,7 +18,7 @@ export const isDigest = (value: string): boolean => value.length === 64 && /^[0-
 /** Printable ASCII that JSON writes without an escape, so every port hashes the same bytes. */
 const isLayerName = (name: string): boolean => name.length <= 128 && /^[A-Za-z0-9._/@:+-]+$/.test(name) && !name.endsWith("\n");
 
-export function validateManifest(manifest: WorkloadManifest): void {
+function validateManifest(manifest: WorkloadManifest): void {
   const refuse = (why: string): never => {
     throw VerifyError.unsupported(`the workload manifest ${why}`);
   };

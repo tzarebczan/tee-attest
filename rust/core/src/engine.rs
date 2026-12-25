@@ -41,11 +41,11 @@ struct Prepared {
 }
 
 fn prepare(adapter: &dyn ProviderAdapter, request: &Request) -> Result<Prepared, VerifyError> {
-    request.policy.validate()?;
+    let manifest = request.policy.validated_workload_digest()?;
     let mut bundle = adapter.bundle(request)?;
     let mut expected = Expected::parse(&request.expect)?;
     bundle.binding.validate(&expected, &bundle.hardware.kind)?;
-    let workload = workload_claim(&bundle, request)?;
+    let workload = workload_claim(&bundle, request, manifest)?;
     if let Some(claim) = &workload {
         // The hash is checked over the digest the evidence names, so that a guest running another
         // workload is told apart from evidence bound to nobody. `workload` compares it with the pin.
@@ -73,8 +73,8 @@ fn prepare(adapter: &dyn ProviderAdapter, request: &Request) -> Result<Prepared,
 }
 
 /// What the request pins and what the evidence names, for a binding that commits to a workload.
-fn workload_claim(bundle: &Bundle, request: &Request) -> Result<Option<WorkloadClaim>, VerifyError> {
-    let manifest = request.policy.workload_manifest.as_ref().map(compute_workload_digest).transpose()?;
+/// `manifest`: the digest of `policy.workload_manifest`.
+fn workload_claim(bundle: &Bundle, request: &Request, manifest: Option<String>) -> Result<Option<WorkloadClaim>, VerifyError> {
     if !bundle.binding.commits_to_workload() {
         if manifest.is_some() {
             return Err(VerifyError::unsupported(format!(
@@ -84,7 +84,7 @@ fn workload_claim(bundle: &Bundle, request: &Request) -> Result<Option<WorkloadC
         }
         return Ok(None);
     }
-    request.policy.require_pinned_guest()?;
+    request.policy.require_pinned_guest(&bundle.hardware.kind)?;
     let pinned = request.expect.workload_digest.clone().or_else(|| manifest.clone());
     Ok(Some(WorkloadClaim { pinned, manifest, observed: bundle.workload_digest.clone() }))
 }
@@ -152,7 +152,9 @@ fn judge(adapter: &dyn ProviderAdapter, request: &Request, host: &Host) -> Resul
     }
     let workload = workload.map(|claim| claim.judge(bound));
     match &workload {
-        Some(Ok(digest)) => add(CheckName::Workload, true, format!("the evidence is bound to the pinned workload digest {}", short_hex(digest))),
+        Some(Ok(digest)) => {
+            add(CheckName::Workload, true, format!("the evidence is bound to the pinned workload digest {}", short_hex(digest)))
+        }
         Some(Err((_, why))) => add(CheckName::Workload, false, why.clone()),
         None => {}
     }

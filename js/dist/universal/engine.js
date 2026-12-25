@@ -15,7 +15,7 @@ import { findProvider, listProviders } from "./providers.js";
 import * as snp from "./snp.js";
 import * as tdx from "./tdx.js";
 import { AMD_ARK_SPKI_SHA256, AWS_NITRO_ROOT_DER_SHA256, amdRoots, intelRoot, nitroRoots } from "./trust.js";
-import { judgeWorkload, validateManifest, workloadDigest } from "./workload.js";
+import { judgeWorkload, workloadDigest } from "./workload.js";
 /** The package version: this implementation has no version of its own. */
 export const ENGINE = { name: "tee-attest-js", version: "0.1.0" };
 /** Nitro's clock and ours may differ by this much before a document counts as from the future. */
@@ -25,28 +25,30 @@ const errorInfo = (error) => error.toJSON();
 function failed(provider, error) {
     return { ok: false, result: error.code, provider, trust_anchors: "production", checks: [], facts: {}, measurements: {}, error: errorInfo(error), engine: { ...ENGINE } };
 }
-/** What the request pins and what the evidence names, for a binding that commits to a workload. */
-function workloadClaim(bundle, request) {
-    const given = request.policy.workload_manifest;
-    const manifest = given === undefined ? undefined : workloadDigest(given);
+/**
+ * What the request pins and what the evidence names, for a binding that commits to a workload.
+ * `manifest`: the digest of `policy.workload_manifest`.
+ */
+function workloadClaim(bundle, request, manifest) {
     if (!commitsToWorkload(bundle.binding)) {
         if (manifest === undefined)
             return undefined;
         throw VerifyError.unsupported(`policy.workload_manifest is not checked by the ${bindingName(bundle.binding)} binding of this request; remove it or use the workload/v1 binding`);
     }
-    requirePinnedGuest(request.policy);
+    requirePinnedGuest(request.policy, bundle.hardware.kind);
     const pinned = request.expect.workload_digest ?? manifest;
     const observed = bundle.workloadDigest;
     return { ...(pinned !== undefined ? { pinned } : {}), ...(manifest !== undefined ? { manifest } : {}), ...(observed !== undefined ? { observed } : {}) };
 }
 function prepare(adapter, request) {
     validatePolicy(request.policy);
-    if (request.policy.workload_manifest !== undefined)
-        validateManifest(request.policy.workload_manifest);
+    // Validated and hashed once, before the evidence is read: a bad manifest is the first error.
+    const given = request.policy.workload_manifest;
+    const manifest = given === undefined ? undefined : workloadDigest(given);
     const bundle = adapter.bundle(request);
     const expected = parseExpected(request.expect);
     validateBinding(bundle.binding, expected, bundle.hardware.kind);
-    const workload = workloadClaim(bundle, request);
+    const workload = workloadClaim(bundle, request, manifest);
     // The hash is checked over the digest the evidence names, so that a guest running another
     // workload is told apart from evidence bound to nobody. `workload` compares it with the pin.
     const hashed = workload?.observed ?? workload?.pinned;

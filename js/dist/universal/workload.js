@@ -13,7 +13,7 @@ const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
 export const isDigest = (value) => value.length === 64 && /^[0-9a-f]+$/.test(value);
 /** Printable ASCII that JSON writes without an escape, so every port hashes the same bytes. */
 const isLayerName = (name) => name.length <= 128 && /^[A-Za-z0-9._/@:+-]+$/.test(name) && !name.endsWith("\n");
-export function validateManifest(manifest) {
+function validateManifest(manifest) {
     const refuse = (why) => {
         throw VerifyError.unsupported(`the workload manifest ${why}`);
     };

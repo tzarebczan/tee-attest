@@ -278,23 +278,37 @@ const DEPENDENT_MEASUREMENTS = [
         why: "it is set by the host or by whoever signed the ID block, so it identifies a workload only beside the launch measurement or the signing key: add measurement, id_key_digest or author_key_digest to the same rule",
     },
 ];
-/** What a rule must pin before a workload digest means anything, per hardware: `all` of the names, or `any` one. */
+/**
+ * What a rule must pin before a workload digest means anything, per hardware kind: `all` of the
+ * names, or `any` one.
+ */
 const GUEST_PINS = [
-    { all: ["mr_td", "rtmr0", "rtmr1", "rtmr2"], any: [] },
-    { all: [], any: ["measurement", "id_key_digest", "author_key_digest"] },
-    { all: [], any: ["pcr0", "pcr8"] },
+    { hardware: "tdx", all: ["mr_td", "rtmr0", "rtmr1", "rtmr2"], any: [] },
+    { hardware: "sev-snp", all: [], any: ["measurement", "id_key_digest", "author_key_digest"] },
+    { hardware: "nitro", all: [], any: ["pcr0", "pcr8"] },
 ];
+function pinsGuest({ all, any }, rule) {
+    // All zero is what the hardware reports for something that is not there (no ID block, no
+    // signing certificate, nothing measured): it is shared by every guest without one.
+    const identifies = (name) => /[^0]/.test((rule.get(name) ?? "").replace(/^0x/, ""));
+    return all.every(identifies) && (any.length === 0 || any.some(identifies));
+}
 /**
  * Refuse a measurement policy under which a workload digest would be the guest's word only: the
  * guest writes the digest itself. With no policy at all the `measurements` check fails.
+ *
+ * Every rule must pin a guest, and at least one a guest of this `hardware`. A rule for other
+ * hardware may stand beside it (one policy for several clouds): it names a measurement this
+ * hardware does not have, so it never matches here.
  */
-export function requirePinnedGuest({ measurements }) {
+export function requirePinnedGuest({ measurements }, hardware) {
     if (measurements === undefined)
         return;
-    const pins = (rule) => GUEST_PINS.some(({ all, any }) => all.every((name) => rule.has(name)) && (any.length === 0 || any.some((name) => rule.has(name))));
-    if (measurements !== "any" && measurements.allow.every(pins))
+    if (measurements !== "any" &&
+        measurements.allow.every((rule) => GUEST_PINS.some((pin) => pinsGuest(pin, rule))) &&
+        measurements.allow.some((rule) => GUEST_PINS.some((pin) => pin.hardware === hardware && pinsGuest(pin, rule))))
         return;
-    throw VerifyError.unsupported("a workload digest is written by the guest, so it identifies a workload only in a guest that is pinned: every measurements.allow rule must name mr_td, rtmr0, rtmr1 and rtmr2 (TDX), measurement, id_key_digest or author_key_digest (SEV-SNP), or pcr0 or pcr8 (Nitro)");
+    throw VerifyError.unsupported("a workload digest is written by the guest, so it identifies a workload only in a guest that is pinned: every measurements.allow rule must name mr_td, rtmr0, rtmr1 and rtmr2 (TDX), measurement, id_key_digest or author_key_digest (SEV-SNP), or pcr0 or pcr8 (Nitro), with values that are not all zero (all zero means absent), and at least one rule must do so for the hardware of this evidence");
 }
 /** Refuse a policy that would let a trust anchor fail, or that cannot mean anything. */
 export function validatePolicy(p) {

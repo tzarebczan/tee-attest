@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -32,6 +33,7 @@ from typing import Any, NoReturn
 WASM_ENV = "TEE_ATTEST_WASM"
 
 _U32 = 0xFFFF_FFFF
+_WORKLOAD_DIGEST = re.compile(r"[0-9a-f]{64}")
 _INTERFACE: dict[str, tuple[list[str], list[str]] | None] = {
     "memory": None,
     "tee_attest_alloc": (["i32"], ["i32"]),
@@ -261,8 +263,8 @@ class UniversalEngine:
         if refused is not None:
             raise UniversalEngineError(refused)
         value = answer.get("value")
-        if not isinstance(value, str):
-            raise UniversalEngineError("the engine's answer to workload_digest has no value")
+        if not isinstance(value, str) or _WORKLOAD_DIGEST.fullmatch(value) is None:
+            raise UniversalEngineError("the engine's answer to workload_digest is not a digest of 64 lowercase hex characters")
         return value
 
     def version(self) -> dict[str, Any]:

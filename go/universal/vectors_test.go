@@ -25,7 +25,7 @@ const (
 var vectorFiles = []struct {
 	name    string
 	atLeast int
-}{{"snp.json", 74}, {"nitro.json", 58}, {"tdx.json", 31}, {"bindings.json", 39}, {"providers.json", 42}, {"workload.json", 72}}
+}{{"snp.json", 74}, {"nitro.json", 58}, {"tdx.json", 31}, {"bindings.json", 39}, {"providers.json", 42}, {"workload.json", 106}}
 
 var errorResults = []string{"evidence_malformed", "unsupported_request", "verifier_unavailable"}
 
@@ -207,6 +207,9 @@ func disagreements(v vector, answer any) []string {
 			differ("checks", got, want)
 		}
 		named("hardware", "binding", "trust_anchors", "workload_digest")
+		if at(answer, "ok") != true {
+			differ("workload_digest of a verdict that is not ok", at(answer, "workload_digest"), absent{})
+		}
 		for key, want := range object("facts") {
 			differ("facts."+key, at(answer, "facts", key), want)
 		}
@@ -364,6 +367,24 @@ func TestTheHarnessReportsAWrongExpectation(t *testing.T) {
 	}
 	if wrong := disagreements(tampered, parse(t, raw)); !reports(wrong, "checks:") {
 		t.Errorf("a wrong check was not reported: %v", wrong)
+	}
+}
+
+func TestTheHarnessReportsAWorkloadDigestInAVerdictThatIsNotOK(t *testing.T) {
+	v := vectorNamed(t, "workload.json", "browser-tee-tampered-layer")
+	raw, err := engine(t).Call(context.Background(), "verify", v.input())
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := parse(t, raw).(map[string]any)
+	if wrong := disagreements(v, answer); len(wrong) > 0 {
+		t.Fatalf("the vector: %v", wrong)
+	}
+	for _, exposed := range []any{strings.Repeat("ab", 32), "", nil} {
+		answer["workload_digest"] = exposed
+		if wrong := disagreements(v, answer); !reports(wrong, "workload_digest of a verdict that is not ok:") {
+			t.Errorf("%v was not reported: %v", exposed, wrong)
+		}
 	}
 }
 

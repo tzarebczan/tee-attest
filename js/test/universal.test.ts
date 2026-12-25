@@ -32,6 +32,7 @@ for (const vector of vectors) {
     const input = vector.input ?? { request: vector.request, host: vector.host };
     const answer = await call(op, input);
     expect(disagreements(vector, answer)).toEqual([]);
+    if (op === "verify" && (answer as { ok: boolean }).ok === false) expect(answer).not.toHaveProperty("workload_digest");
     expect(machineFields(answer)).toStrictEqual(machineFields(wasm.call(op, input)));
     if (vector.name.endsWith("-partial-chain")) {
       for (const inspection of [await call("inspect", input), wasm.call("inspect", input)]) {

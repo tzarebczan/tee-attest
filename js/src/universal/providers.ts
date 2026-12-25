@@ -295,10 +295,13 @@ const phalaDstack: Adapter = {
     const binding = resolveBinding(request.binding, PHALA_INFO.bindings, "phala-dstack");
     const eventLog = fromEither("event_log");
     const appCompose = asString(fromEither("app_compose"));
+    // As the canonical reader has it: null is absent, any other type is malformed.
+    const digest = field(evidence, "workload_digest") ?? undefined;
+    if (digest !== undefined && typeof digest !== "string") throw VerifyError.malformed("phala-dstack: workload_digest is not a string");
     return {
       hardware: { kind: "tdx", body: quote, certs: [] },
       binding,
-      ...claimedDigest(asString(field(evidence, "workload_digest")), "phala-dstack"),
+      ...claimedDigest(digest, "phala-dstack"),
       dstack: { ...(eventLog !== undefined ? { eventLog } : {}), ...(appCompose !== undefined ? { appCompose } : {}) },
     };
   },

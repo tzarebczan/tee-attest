@@ -2,7 +2,6 @@ import { type WorkloadManifest } from "./model.ts";
 export declare const WORKLOAD_SCHEMA = "workload/v1";
 /** A SHA-256 as a workload writes it: 64 lowercase hex characters, with no prefix. */
 export declare const isDigest: (value: string) => boolean;
-export declare function validateManifest(manifest: WorkloadManifest): void;
 /** SHA-256 over the manifest's RFC 8785 (JCS) form: sorted keys, no whitespace. A manifest that is not well formed has no digest. */
 export declare function workloadDigest(manifest: WorkloadManifest): string;
 /** What a request says about its workload, for a binding that commits to a workload digest. */

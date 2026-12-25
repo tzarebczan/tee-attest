@@ -6,7 +6,7 @@
 //! so a misspelt option is an error and never a silently weaker check.
 
 use crate::error::VerifyError;
-use crate::workload::WorkloadManifest;
+use crate::workload::{WorkloadManifest, compute_workload_digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -367,36 +367,63 @@ const DEPENDENT_MEASUREMENTS: [Dependent; 2] = [
     },
 ];
 
-/// What a rule must pin before a workload digest means anything, per hardware: `all` of the
-/// names, or `any` one. The guest itself writes the digest into its report data, so a guest
-/// whose boot chain nobody pinned can write any digest it likes.
-const GUEST_PINS: [(&[&str], &[&str]); 3] = [
-    (&["mr_td", "rtmr0", "rtmr1", "rtmr2"], &[]),
-    (&[], &["measurement", "id_key_digest", "author_key_digest"]),
-    (&[], &["pcr0", "pcr8"]),
+/// What a rule must pin before a workload digest means anything, per hardware kind.
+struct GuestPin {
+    hardware: &'static str,
+    all: &'static [&'static str],
+    any: &'static [&'static str],
+}
+
+/// `all` of the names, or `any` one. The guest itself writes the digest into its report data, so
+/// a guest whose boot chain nobody pinned can write any digest it likes.
+const GUEST_PINS: [GuestPin; 3] = [
+    GuestPin { hardware: "tdx", all: &["mr_td", "rtmr0", "rtmr1", "rtmr2"], any: &[] },
+    GuestPin { hardware: "sev-snp", all: &[], any: &["measurement", "id_key_digest", "author_key_digest"] },
+    GuestPin { hardware: "nitro", all: &[], any: &["pcr0", "pcr8"] },
 ];
+
+impl GuestPin {
+    fn pins(&self, rule: &BTreeMap<String, String>) -> bool {
+        // All zero is what the hardware reports for something that is not there (no ID block, no
+        // signing certificate, nothing measured): it is shared by every guest without one.
+        let identifies =
+            |name: &&str| rule.get(*name).is_some_and(|value| value.strip_prefix("0x").unwrap_or(value).bytes().any(|b| b != b'0'));
+        self.all.iter().all(identifies) && (self.any.is_empty() || self.any.iter().any(identifies))
+    }
+}
 
 impl Policy {
     /// Refuse a measurement policy under which a workload digest would be the guest's word only.
     /// With no policy at all the `measurements` check fails, so nothing needs refusing.
-    pub fn require_pinned_guest(&self) -> Result<(), VerifyError> {
-        let pins = |rule: &BTreeMap<String, String>| {
-            GUEST_PINS.iter().any(|(all, any)| {
-                all.iter().all(|name| rule.contains_key(*name)) && (any.is_empty() || any.iter().any(|name| rule.contains_key(*name)))
-            })
+    ///
+    /// Every rule must pin a guest, and at least one a guest of this `hardware`. A rule for other
+    /// hardware may stand beside it (one policy for several clouds): it names a measurement this
+    /// hardware does not have, so it never matches here.
+    pub fn require_pinned_guest(&self, hardware: &str) -> Result<(), VerifyError> {
+        let pinned = match &self.measurements {
+            None => true,
+            Some(MeasurementPolicy::Any) => false,
+            Some(MeasurementPolicy::Allow(rules)) => {
+                rules.iter().all(|rule| GUEST_PINS.iter().any(|pin| pin.pins(rule)))
+                    && rules.iter().any(|rule| GUEST_PINS.iter().any(|pin| pin.hardware == hardware && pin.pins(rule)))
+            }
         };
-        match &self.measurements {
-            Some(MeasurementPolicy::Any) => {}
-            Some(MeasurementPolicy::Allow(rules)) if !rules.iter().all(pins) => {}
-            _ => return Ok(()),
+        if pinned {
+            return Ok(());
         }
         Err(VerifyError::unsupported(
-            "a workload digest is written by the guest, so it identifies a workload only in a guest that is pinned: every measurements.allow rule must name mr_td, rtmr0, rtmr1 and rtmr2 (TDX), measurement, id_key_digest or author_key_digest (SEV-SNP), or pcr0 or pcr8 (Nitro)",
+            "a workload digest is written by the guest, so it identifies a workload only in a guest that is pinned: every measurements.allow rule must name mr_td, rtmr0, rtmr1 and rtmr2 (TDX), measurement, id_key_digest or author_key_digest (SEV-SNP), or pcr0 or pcr8 (Nitro), with values that are not all zero (all zero means absent), and at least one rule must do so for the hardware of this evidence",
         ))
     }
 
     /// Refuse a policy that would let a trust anchor fail, or that cannot mean anything.
     pub fn validate(&self) -> Result<(), VerifyError> {
+        self.validated_workload_digest().map(drop)
+    }
+
+    /// `validate`, and the digest of `workload_manifest` when there is one: a manifest is
+    /// validated and hashed once per request.
+    pub(crate) fn validated_workload_digest(&self) -> Result<Option<String>, VerifyError> {
         if let Some(name) = self.optional_checks.iter().find(|n| !OPTIONAL_ALLOWED.contains(n)) {
             return Err(VerifyError::unsupported(format!("the {name} check cannot be optional (only tcb, rtmr3, compose and gpu may be)")));
         }
@@ -431,9 +458,7 @@ impl Policy {
                 }
             }
         }
-        if let Some(manifest) = &self.workload_manifest {
-            manifest.validate()?;
-        }
+        let workload_digest = self.workload_manifest.as_ref().map(compute_workload_digest).transpose()?;
         for (list, allowed) in
             [(&self.snp.allowed_products, &["Milan", "Genoa", "Turin"][..]), (&self.snp.allowed_signers, &["vcek", "vlek"][..])]
         {
@@ -443,7 +468,7 @@ impl Policy {
                 return Err(VerifyError::unsupported(format!("the list must name some of {}", allowed.join(", "))));
             }
         }
-        Ok(())
+        Ok(workload_digest)
     }
 }
 

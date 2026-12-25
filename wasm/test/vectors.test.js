@@ -27,6 +27,15 @@ test("the harness reports a wrong expectation", () => {
   assert.ok(disagreements(tampered, engine.call("verify", inputOf(tampered))).some((w) => w.startsWith("checks:")));
 });
 
+test("the harness reports a workload digest in a verdict that is not ok", () => {
+  const vector = loadVectors("workload.json").find((v) => v.name === "browser-tee-tampered-layer");
+  const answer = engine.call("verify", inputOf(vector));
+  assert.deepEqual(disagreements(vector, answer), []);
+  for (const workload_digest of ["ab".repeat(32), "", null]) {
+    assert.ok(disagreements(vector, { ...answer, workload_digest }).some((w) => w.startsWith("workload_digest of a verdict that is not ok:")));
+  }
+});
+
 test("no vector that must fail is ever ok, whatever else the answer says", () => {
   let rejected = 0;
   for (const file of Object.keys(VECTOR_FILES)) {

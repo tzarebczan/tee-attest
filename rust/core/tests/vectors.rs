@@ -53,6 +53,10 @@ fn disagreements(vector: &Value) -> Vec<String> {
                     differ(key, &answer[key], want);
                 }
             }
+            if answer["ok"] != json!(true) {
+                differ("workload_digest of a verdict that is not ok", &json!(answer.get("workload_digest")), &Value::Null);
+                differ("workload_digest key of a verdict that is not ok", &json!(answer.get("workload_digest").is_some()), &json!(false));
+            }
             subset(&mut differ, "facts", &answer["facts"]);
             subset(&mut differ, "measurements", &answer["measurements"]);
             if let Some(needs) = expect.get("needs") {
@@ -125,7 +129,7 @@ fn provider_vectors() {
 
 #[test]
 fn workload_vectors() {
-    run("workload.json", 72);
+    run("workload.json", 106);
 }
 
 /// The harness itself: a vector whose expectation is wrong must be reported, or a green run

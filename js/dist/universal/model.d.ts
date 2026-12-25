@@ -187,7 +187,11 @@ export declare const MEASUREMENT_NAMES: readonly string[];
 /**
  * Refuse a measurement policy under which a workload digest would be the guest's word only: the
  * guest writes the digest itself. With no policy at all the `measurements` check fails.
+ *
+ * Every rule must pin a guest, and at least one a guest of this `hardware`. A rule for other
+ * hardware may stand beside it (one policy for several clouds): it names a measurement this
+ * hardware does not have, so it never matches here.
  */
-export declare function requirePinnedGuest({ measurements }: Policy): void;
+export declare function requirePinnedGuest({ measurements }: Policy, hardware: string): void;
 /** Refuse a policy that would let a trust anchor fail, or that cannot mean anything. */
 export declare function validatePolicy(p: Policy): void;

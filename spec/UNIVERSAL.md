@@ -68,7 +68,7 @@ set the time, the trust anchors or the provider registry.
     "user_data": "…hex…",                   // Nitro: the exact user_data (1 to 512 bytes)
     "public_key": "…hex…",                  // the key the caller will encrypt to or talk to
     "tls_exporter": "…hex…",                // 32 bytes, from the caller's own TLS connection (§6)
-    "tls_spki_sha256": "…hex…"              // dstack gateways: the TLS key the caller observed
+    "tls_spki_sha256": "…hex…",             // dstack gateways: the TLS key the caller observed
     "workload_digest": "…64 lowercase hex…" // the workload that must run (§8.3)
   },
   "policy": { … },                          // §7
@@ -76,6 +76,11 @@ set the time, the trust anchors or the provider registry.
   "collateral": { "tdx": { … }, "snp_certs": ["-----BEGIN CERTIFICATE-----…"] }   // §4.4
 }
 ```
+
+This lists every field, not one request that would pass. Which `expect` fields a request may
+carry depends on its binding (§5), and one the binding does not read is `unsupported_request`:
+`channel/v1` reads `tls_exporter` and `nonce`, and `workload_digest` needs
+`workload/v1` or a rule that names it (§8.3).
 
 Every object is closed: an unknown field anywhere in the request is `unsupported_request`.
 A misspelt policy field must not silently become no policy, and `"verified": true` has nowhere
@@ -583,9 +588,19 @@ fields that were left out not written.
 {"baseDigest":"…","layers":[{"bytes":1048576,"name":"browser-runtime","sha256":"…"}],"profileDigest":"…","schema":"workload/v1"}
 ```
 
-The operation `workload_digest` computes it (`computeWorkloadDigest` in JavaScript and
-WebAssembly, `compute_workload_digest` in Rust and Python, `ComputeWorkloadDigest` in Go). The
-engine hashes the manifest, not the layers: whoever builds or mounts a layer checks its bytes.
+The operation `workload_digest` computes it. Each surface has a helper for it, which gives the
+64 characters or fails, a malformed manifest included:
+
+| Surface | Helper |
+|---|---|
+| Rust | `tee_attest_core::compute_workload_digest(&WorkloadManifest) -> Result<String, VerifyError>` |
+| JavaScript | `computeWorkloadDigest(manifest): string` from `@tzarebczan/tee-attest/universal`; throws `EngineError` |
+| WebAssembly | `engine.computeWorkloadDigest(manifest): string` on an `Engine`; throws `EngineError` |
+| Python | `UniversalEngine.compute_workload_digest(manifest) -> str`; raises `UniversalEngineError` |
+| Go | `(*universal.Engine).ComputeWorkloadDigest(ctx, manifest) (string, error)` |
+
+Python and Go also refuse an engine answer that is not 64 lowercase hex characters. The engine
+hashes the manifest, not the layers: whoever builds or mounts a layer checks its bytes.
 
 **The binding.** The guest commits to the digest in its evidence (the report data; on Nitro,
 `user_data`), as browser-tee guests do:
@@ -620,8 +635,23 @@ evidence: when `quote` fails it is the only check.
 **The digest is the guest's word.** The guest's software computes the report data, so a foreign
 guest on genuine hardware can write any digest. It means something only in a guest that is
 itself pinned. As in §7.2, a request that checks a workload is therefore
-`unsupported_request` under `"any"`, and every `allow` rule must name one of: `mr_td`, `rtmr0`,
-`rtmr1` and `rtmr2`; `measurement`, `id_key_digest` or `author_key_digest`; `pcr0` or `pcr8`.
+`unsupported_request` under `"any"`, and every `allow` rule must pin a guest:
+
+| Hardware | A rule pins a guest when it names |
+|---|---|
+| TDX | all of `mr_td`, `rtmr0`, `rtmr1` and `rtmr2` |
+| SEV-SNP | one of `measurement`, `id_key_digest`, `author_key_digest` |
+| Nitro | one of `pcr0`, `pcr8` |
+
+A value of all zero does not count. It is what the hardware reports for something that is not
+there: `id_key_digest` without an ID block, `pcr8` of an image nobody signed, `pcr0` of a
+debug-mode enclave. Every guest without that thing has it. Beside a value that does count it is
+allowed.
+
+At least one rule must pin a guest of the hardware the evidence is for. Rules for other hardware
+may stand beside it, so that one policy serves several clouds: each names a measurement this
+hardware does not have and so never matches here (§7.2). A policy with only such rules is
+`unsupported_request`.
 
 **And it is worth what those measurements cover.** If they do not reach the filesystem the
 layers are loaded from (dm-verity, with the root hash in the measured command line), whoever can
@@ -908,8 +938,8 @@ Not checked, written down rather than hidden:
   shown, which no genuine quote at hand carries.
 - Tampered and malformed cases are derived from both kinds.
 
-320 vectors: `snp.json` 76, `nitro.json` 58, `tdx.json` 31, `bindings.json` 39,
-`providers.json` 44, `workload.json` 72. 246 of them demand an answer other than `ok`.
+354 vectors: `snp.json` 76, `nitro.json` 58, `tdx.json` 31, `bindings.json` 39,
+`providers.json` 44, `workload.json` 106. 278 of them demand an answer other than `ok`.
 
 Expectations are written by hand in `js/e2e/universal-vectors.ts` and the generator refuses to
 write a file when the engine disagrees with one. Every implementation runs every vector:

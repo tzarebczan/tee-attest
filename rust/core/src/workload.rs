@@ -9,6 +9,7 @@ use crate::error::VerifyError;
 use crate::model::present;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 pub const WORKLOAD_SCHEMA: &str = "workload/v1";
 const MAX_LAYERS: usize = 128;
@@ -65,11 +66,12 @@ impl WorkloadManifest {
         if self.layers.is_empty() || self.layers.len() > MAX_LAYERS {
             return refuse(format!("must have 1 to {MAX_LAYERS} layers"));
         }
+        let mut seen = HashSet::with_capacity(self.layers.len());
         for (i, layer) in self.layers.iter().enumerate() {
             if !is_layer_name(&layer.name) {
                 return refuse(format!("names layer {i} with something else than 1 to {MAX_NAME} of A-Z a-z 0-9 . _ / @ : + -"));
             }
-            if self.layers[..i].iter().any(|other| other.name == layer.name) {
+            if !seen.insert(layer.name.as_str()) {
                 return refuse(format!("names layer {i} like an earlier one"));
             }
             if !is_digest(&layer.sha256) {
@@ -124,13 +126,19 @@ impl WorkloadClaim {
     /// verdict's result when this is the only failed check, and a detail.
     pub fn judge(&self, bound: bool) -> Result<String, (&'static str, String)> {
         let Some(pinned) = &self.pinned else {
-            return Err((DIGEST_MISSING, "neither expect.workload_digest nor policy.workload_manifest was given: no workload is pinned".into()));
+            return Err((
+                DIGEST_MISSING,
+                "neither expect.workload_digest nor policy.workload_manifest was given: no workload is pinned".into(),
+            ));
         };
         if self.manifest.as_ref().is_some_and(|digest| digest != pinned) {
             return Err((DIGEST_MISMATCH, "the workload manifest does not have the digest expect.workload_digest pins".into()));
         }
         let Some(observed) = &self.observed else {
-            return Err((DIGEST_MISSING, "the evidence does not say which workload digest it is bound to (evidence.workload_digest)".into()));
+            return Err((
+                DIGEST_MISSING,
+                "the evidence does not say which workload digest it is bound to (evidence.workload_digest)".into(),
+            ));
         };
         if observed != pinned {
             return Err((DIGEST_MISMATCH, "the evidence is for another workload digest than the pinned one".into()));

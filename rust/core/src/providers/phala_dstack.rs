@@ -45,19 +45,23 @@ impl ProviderAdapter for PhalaDstack {
         let from_either = |name: &str| {
             evidence.get(name).filter(|v| !v.is_null()).cloned().or_else(|| tcb_info.as_ref().and_then(|t| t.get(name)).cloned())
         };
+        let binding = Binding::resolve(request.binding.as_ref(), &OFFERED, "phala-dstack")?;
+        // As the canonical reader has it: null is absent, any other type is malformed.
+        let workload_digest = match evidence.get("workload_digest") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(digest)) => Some(digest.clone()),
+            Some(_) => return Err(malformed("workload_digest is not a string")),
+        };
         Ok(Bundle {
             hardware: HardwareEvidence { kind: "tdx".into(), body: quote, ..Default::default() },
-            binding: Binding::resolve(request.binding.as_ref(), &OFFERED, "phala-dstack")?,
+            binding,
             dstack: Some(DstackWorkload {
                 event_log: from_either("event_log"),
                 app_compose: from_either("app_compose").and_then(|v| v.as_str().map(str::to_string)),
                 claimed_compose_hash: None,
             }),
             gpu: None,
-            workload_digest: claimed_digest(
-                evidence.get("workload_digest").and_then(Value::as_str).map(str::to_string),
-                "phala-dstack",
-            )?,
+            workload_digest: claimed_digest(workload_digest, "phala-dstack")?,
         })
     }
 }

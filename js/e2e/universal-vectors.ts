@@ -96,7 +96,7 @@ function check(vector: Vector) {
       differ("error.code", answer.error?.code, expect.result);
       differ("checks of an error", answer.checks, []);
     } else differ("error", answer.error, undefined);
-    if (expect.result !== "ok") differ("workload_digest of a verdict that is not ok", answer.workload_digest, undefined);
+    if (answer.ok !== true) differ("workload_digest of a verdict that is not ok", answer.workload_digest, undefined);
   } else if (op === "inspect") {
     if (expect.result === "ok") {
       differ("verified", answer.verified, false);
@@ -2219,6 +2219,38 @@ const nearCase = (role: string) => liveNear.cases.find((c: any) => c.role === ro
   vector({ name: "browser-tee-no-measurement-policy", description: "No measurement policy: the measurements check fails, as everywhere.", request: request({ policy: {} }), host: snpHost, expect: { result: "measurements_changed", checks: checks(SNP, { fail: ["measurements"] }) } });
   vector({ name: "browser-tee-any-measurements", description: "The guest writes the digest itself, so under \"any\" a foreign guest could write the pinned one: refused.", request: request({ policy: ANY }), host: snpHost, expect: { result: "unsupported_request" } });
   vector({ name: "browser-tee-firmware-pinned-alone", description: "On TDX mr_td covers the firmware only: a host could boot it with its own kernel, which writes the pinned digest.", request: request({ evidence: tdx(tdxQuote), policy: { measurements: { allow: [{ mr_td: register(TD.mrTd) }] } }, collateral: { tdx: intelShaped.collateral } }), host: tdxHost, expect: { result: "unsupported_request" } });
+
+  // ----- a pin must identify a guest: all zero is what hardware reports for something absent -----
+  const zero = "00".repeat(48);
+  const refusedPin = (name: string, description: string, on: Record<string, unknown>, host: unknown, allow: Record<string, string>[]) =>
+    vector({ name: `browser-tee-pin-${name}`, description, request: request({ ...on, policy: { measurements: { allow } } }), host, expect: { result: "unsupported_request" } });
+  const ruleOf = (pin: { measurements: { allow: Record<string, string>[] } }) => pin.measurements.allow[0]!;
+  const [snpRule, tdxRule, nitroRule] = [ruleOf(SNP_PIN), ruleOf(TDX_PIN), ruleOf(NITRO_PIN)];
+  const onSnp = {};
+  const onTdx = { evidence: tdx(tdxQuote), collateral: { tdx: intelShaped.collateral } };
+  const onNitro = { evidence: { nitro: { document: nitroDoc(bound) }, workload_digest: digest } };
+  refusedPin("snp-id-key-absent", "This guest was launched without an ID block, so its id_key_digest is all zero, as is that of every such guest: the rule would match a foreign one.", onSnp, snpHost, [{ id_key_digest: zero }]);
+  refusedPin("snp-author-key-absent", "The same for the author key.", onSnp, snpHost, [{ author_key_digest: zero }]);
+  refusedPin("snp-measurement-zero", "A launch measurement of all zero names no guest.", onSnp, snpHost, [{ measurement: zero }]);
+  refusedPin("snp-both-keys-absent-prefixed", "Two absent keys are no better than one, and a 0x prefix does not make a value.", onSnp, snpHost, [{ id_key_digest: `0x${zero}`, author_key_digest: `0x${zero}` }]);
+  refusedPin("snp-absent-key-beside-a-real-rule", "Any rule can be the one that matches, so each must pin a guest.", onSnp, snpHost, [snpRule, { id_key_digest: zero }]);
+  for (const name of ["mr_td", "rtmr0", "rtmr1", "rtmr2"]) refusedPin(`tdx-${name.replace("_", "-")}-zero`, `${name} of all zero: that part of the boot chain was not measured.`, onTdx, tdxHost, [{ ...tdxRule, [name]: zero }]);
+  refusedPin("nitro-pcr0-zero", "PCR0 is all zero in every debug-mode enclave.", onNitro, nitroHost, [{ pcr0: zero }]);
+  refusedPin("nitro-pcr8-absent", "PCR8 is all zero in every enclave whose image is not signed, this one too.", onNitro, nitroHost, [{ pcr8: zero }]);
+  vector({ name: "browser-tee-pin-snp-measurement-beside-absent-key", description: "Beside a launch measurement, an all-zero id_key_digest may say that there must be no ID block.", request: request({ policy: { measurements: { allow: [{ ...snpRule, id_key_digest: zero }] } } }), host: snpHost, expect: { result: "ok", workload_digest: digest, checks: checks(SNP) } });
+
+  // ----- and a guest of the hardware that is being verified -----
+  refusedPin("snp-evidence-tdx-rule", "A policy that pins only TDX guests pins nothing about an SEV-SNP one.", onSnp, snpHost, [tdxRule]);
+  refusedPin("snp-evidence-nitro-rule", "The same with a Nitro rule.", onSnp, snpHost, [nitroRule]);
+  refusedPin("tdx-evidence-snp-rule", "SEV-SNP's launch measurement on TDX evidence.", onTdx, tdxHost, [snpRule]);
+  refusedPin("tdx-evidence-snp-rule-with-firmware", "SEV-SNP's launch measurement does not complete a TDX rule that names the firmware only.", onTdx, tdxHost, [{ ...snpRule, mr_td: tdxRule.mr_td! }]);
+  refusedPin("nitro-evidence-snp-rule", "SEV-SNP's launch measurement on a Nitro document.", onNitro, nitroHost, [snpRule]);
+  refusedPin("snp-evidence-absent-key-beside-other-hardware", "A rule for other hardware does not make up for an absent identity on this one.", onSnp, snpHost, [tdxRule, { id_key_digest: zero }]);
+  vector({ name: "browser-tee-pin-several-clouds", description: "One policy for three clouds: each rule pins a guest of its own hardware, and the one for this hardware decides.", request: request({ policy: { measurements: { allow: [tdxRule, nitroRule, snpRule] } } }), host: snpHost, expect: { result: "ok", workload_digest: digest, checks: checks(SNP) } });
+
+  // ----- which error comes first -----
+  vector({ name: "browser-tee-bad-manifest-before-bad-evidence", description: "The policy is read before the evidence, so a manifest that is not well formed is the error even when the evidence is malformed too.", request: request({ evidence: {}, policy: { ...SNP_PIN, workload_manifest: { ...manifest, layers: [] } } }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "browser-tee-bad-evidence-before-unpinned-guest", description: "The evidence is read before the guest pin is judged.", request: request({ evidence: {}, policy: ANY }), host: snpHost, expect: { result: "evidence_malformed" } });
   vector({ name: "browser-tee-workload-check-not-optional", description: "The workload check cannot be waived.", request: request({ policy: { ...SNP_PIN, optional_checks: ["workload"] } }), host: snpHost, expect: { result: "unsupported_request" } });
   vector({ name: "browser-tee-weaker-binding", description: "browser-tee offers no binding that leaves the workload out.", request: request({ binding: "channel/v1" }), host: snpHost, expect: { result: "unsupported_request" } });
   vector({ name: "browser-tee-inspect", description: "What browser-tee evidence needs, before anything is pinned.", op: "inspect", request: { provider: "browser-tee", evidence: snp(snpGood) }, host: snpHost, expect: { result: "ok", hardware: "sev-snp", binding: "workload/v1", needs: [] } });
@@ -2241,6 +2273,13 @@ const nearCase = (role: string) => liveNear.cases.find((c: any) => c.role === ro
     const phala = { provider: "phala-dstack", binding: "workload/v1", policy: { ...TDX_PIN, workload_manifest: manifest }, collateral: { tdx: intelShaped.collateral } };
     vector({ name: "phala-dstack-workload", description: "A dstack guest with workload/v1: the workload check stands beside the event log and compose checks.", request: request({ ...phala, evidence }), host: tdxHost, expect: { result: "ok", workload_digest: digest, checks: checks(DSTACK) } });
     vector({ name: "phala-dstack-workload-mismatch", description: "The same guest against another pinned workload.", request: request({ ...phala, evidence, expect: { ...session, workload_digest: other }, policy: TDX_PIN }), host: tdxHost, expect: { result: "workload_digest_mismatch", checks: checks(DSTACK, { fail: ["workload"] }) } });
+    vector({ name: "phala-dstack-workload-digest-null", description: "A null in the evidence is a field left out, as for the other providers: the digest is missing.", request: request({ ...phala, evidence: { ...evidence, workload_digest: null } }), host: tdxHost, expect: { result: "workload_digest_missing", checks: checks(DSTACK, { fail: ["workload"] }) } });
+    for (const [type, value] of Object.entries({ number: 12345, boolean: true, array: [digest], object: { sha256: digest } })) {
+      const malformed = `An observed digest that is a JSON ${type} is malformed evidence, not a missing digest`;
+      vector({ name: `phala-dstack-workload-digest-${type}`, description: `${malformed}.`, request: request({ ...phala, evidence: { ...evidence, workload_digest: value } }), host: tdxHost, expect: { result: "evidence_malformed" } });
+      vector({ name: `browser-tee-workload-digest-${type}`, description: `${malformed}: the same in canonical evidence.`, request: request({ evidence: { snp: snp(snpGood).snp, workload_digest: value } }), host: snpHost, expect: { result: "evidence_malformed" } });
+      vector({ name: `aws-nitro-workload-digest-${type}`, description: `${malformed}: the same beside a Nitro document.`, request: request({ ...awsNitro, evidence: { document: nitroDoc(bound), workload_digest: value }, policy: NITRO_PIN }), host: nitroHost, expect: { result: "evidence_malformed" } });
+    }
   }
   vector({ name: "digest-not-read-by-the-binding", description: "A workload digest under a binding that does not commit to one: refused, not ignored.", request: request({ provider: "gcp-cvm", binding: "channel/v1", expect: { tls_exporter: hex(exporter), nonce: hex(nonce), workload_digest: digest }, policy: SNP_PIN }), host: snpHost, expect: { result: "unsupported_request" } });
   vector({ name: "manifest-not-read-by-the-binding", description: "The same for a manifest.", request: request({ provider: "gcp-cvm", expect: { report_data: hex(bound) } }), host: snpHost, expect: { result: "unsupported_request" } });

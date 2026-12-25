@@ -156,7 +156,9 @@ pub fn validate_rule(rule: &HashRule) -> Result<(), VerifyError> {
                 }
             }
             Part::Expect { expect, .. } => {
-                return Err(VerifyError::unsupported(format!("a binding rule can use nonce, tls_exporter, public_key or workload_digest, not {expect:?}")));
+                return Err(VerifyError::unsupported(format!(
+                    "a binding rule can use nonce, tls_exporter, public_key or workload_digest, not {expect:?}"
+                )));
             }
             _ => return Err(VerifyError::unsupported("a binding rule part is too long or not hex")),
         }

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -369,6 +370,9 @@ func (e *Engine) Providers(ctx context.Context, host *Host) ([]Provider, error) 
 	return answer.Providers, nil
 }
 
+// workloadDigestPattern is how a workload digest is written (UNIVERSAL §8.3).
+var workloadDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 // ComputeWorkloadDigest gives the digest of a workload/v1 manifest (UNIVERSAL §8.3): what a
 // guest binds into its evidence and a caller pins. manifest is its JSON: a map, a struct or a
 // json.RawMessage. A malformed manifest is an error.
@@ -387,8 +391,8 @@ func (e *Engine) ComputeWorkloadDigest(ctx context.Context, manifest any) (strin
 	if answer.Error != nil {
 		return "", &Error{Op: "workload_digest", Message: answer.Error.Message}
 	}
-	if answer.Value == "" {
-		return "", &Error{Op: "workload_digest", Message: "the engine's answer has no value"}
+	if !workloadDigestPattern.MatchString(answer.Value) {
+		return "", &Error{Op: "workload_digest", Message: "the engine's answer is not a digest of 64 lowercase hex characters"}
 	}
 	return answer.Value, nil
 }
