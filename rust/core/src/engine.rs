@@ -118,7 +118,7 @@ fn judge(adapter: &dyn ProviderAdapter, request: &Request, host: &Host) -> Resul
     if custom_anchors {
         verdict.trust_anchors = "custom";
     }
-    let facts = match verifier.verify(&bundle.hardware, host) {
+    let mut facts = match verifier.verify(&bundle.hardware, host) {
         Ok(facts) => facts,
         Err(HardwareError::Rejected(why)) => {
             // The hardware trust anchor failed: this is the only check, and it is never optional.
@@ -174,6 +174,44 @@ fn judge(adapter: &dyn ProviderAdapter, request: &Request, host: &Host) -> Resul
     }
     let (ok, detail) = judge_measurements(policy, &measurements);
     add(CheckName::Measurements, ok, detail);
+
+    if bundle.tpm.is_some() || policy.tpm.is_active() {
+        match &bundle.tpm {
+            None => add(CheckName::Tpm, false, "policy.tpm requires a TPM 2.0 quote bound to the hardware report, but none was provided".into()),
+            Some(tpm_ev) => match crate::hardware::tpm2::verify_tpm2_quote(tpm_ev, &bundle.hardware.body, host.now, &policy.tpm) {
+                Ok(verified) => {
+                    let pcrs_json: Map<String, Value> = verified.pcrs.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+                    facts.facts.insert(
+                        "tpm".into(),
+                        json!({
+                            "verified": true,
+                            "trust_anchor": verified.trust_anchor,
+                            "ak_subject_cn": verified.ak_subject_cn,
+                            "ak_spki_sha256": verified.ak_spki_sha256,
+                            "event_log_verified": verified.event_log_verified,
+                            "event_count": verified.event_count,
+                            "pcr4_boot_digests": verified.pcr4_boot_digests,
+                            "pcrs": pcrs_json,
+                        }),
+                    );
+                    if verified.trust_anchor == "custom" {
+                        verdict.trust_anchors = "custom";
+                    }
+                    let ev_note = if verified.event_log_verified {
+                        format!(", {} TCG2 events replayed", verified.event_count)
+                    } else {
+                        String::new()
+                    };
+                    add(
+                        CheckName::Tpm,
+                        true,
+                        format!("TPM 2.0 quote verified against {} (bound to SHA-256 of report{ev_note})", verified.trust_anchor),
+                    );
+                }
+                Err(why) => add(CheckName::Tpm, false, why),
+            },
+        }
+    }
 
     let failed: Vec<CheckName> = checks.iter().filter(|c| !c.ok && !c.optional).map(|c| c.name).collect();
     verdict.ok = failed.is_empty();

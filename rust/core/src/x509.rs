@@ -12,9 +12,12 @@ use x509_cert::Certificate;
 use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages};
 
 const ID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const SECP256R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 const SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 const ECDSA_WITH_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
+const SHA256_WITH_RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
 const RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
 const BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 const KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
@@ -47,6 +50,8 @@ fn tlv(bytes: &[u8], at: usize) -> Result<(usize, usize), String> {
 }
 
 pub enum PublicKey {
+    /// An uncompressed SEC1 point on P-256 (TPM2 EK/AK keys).
+    P256(Vec<u8>),
     /// An uncompressed SEC1 point on P-384.
     P384(Vec<u8>),
     Rsa(rsa::PublicKey),
@@ -99,6 +104,7 @@ impl Cert {
         if spki.algorithm.oid == ID_EC_PUBLIC_KEY {
             let curve = spki.algorithm.parameters.as_ref().and_then(|p| p.decode_as::<ObjectIdentifier>().ok());
             return match (curve, spki.subject_public_key.as_bytes()) {
+                (Some(SECP256R1), Some(point)) => PublicKey::P256(point.to_vec()),
                 (Some(SECP384R1), Some(point)) => PublicKey::P384(point.to_vec()),
                 _ => PublicKey::Other,
             };
@@ -196,7 +202,9 @@ impl Cert {
         let signature = self.cert.signature().as_bytes().ok_or("the signature is not a whole number of bytes")?;
         let tbs = &self.der[self.tbs.clone()];
         match (algorithm, issuer.public_key()) {
+            (ECDSA_WITH_SHA256, PublicKey::P256(point)) => verify_p256_der(&point, tbs, signature),
             (ECDSA_WITH_SHA384, PublicKey::P384(point)) => verify_p384_der(&point, tbs, signature),
+            (SHA256_WITH_RSA_ENCRYPTION, PublicKey::Rsa(key)) => verify_rsa_pkcs1_sha256(&key, tbs, signature),
             (RSASSA_PSS, PublicKey::Rsa(key)) => {
                 let key = rsa::pss::VerifyingKey::<Sha384>::new_with_salt_len(key, PSS_SALT_LEN);
                 let signature = rsa::pss::Signature::try_from(signature).map_err(|_| "malformed RSA signature".to_string())?;
@@ -205,6 +213,29 @@ impl Cert {
             _ => Err("a signature algorithm or issuer key not accepted here".into()),
         }
     }
+}
+
+fn p256_key(point: &[u8]) -> Result<p256::ecdsa::VerifyingKey, String> {
+    p256::ecdsa::VerifyingKey::from_sec1_bytes(point).map_err(|_| "not a P-256 public key".to_string())
+}
+
+/// ECDSA P-256 over SHA-256(message), signature as DER (X.509).
+pub fn verify_p256_der(point: &[u8], message: &[u8], signature_der: &[u8]) -> Result<(), String> {
+    let signature = p256::ecdsa::DerSignature::from_bytes(signature_der).map_err(|_| "malformed ECDSA signature".to_string())?;
+    p256_key(point)?.verify(message, &signature).map_err(|_| "the ECDSA signature does not verify".to_string())
+}
+
+/// ECDSA P-256 over SHA-256(message), signature as big-endian r ‖ s (64 bytes: TPM2_Quote).
+pub fn verify_p256_raw(point: &[u8], message: &[u8], r_s: &[u8]) -> Result<(), String> {
+    let signature = p256::ecdsa::Signature::from_slice(r_s).map_err(|_| "malformed ECDSA signature".to_string())?;
+    p256_key(point)?.verify(message, &signature).map_err(|_| "the ECDSA signature does not verify".to_string())
+}
+
+/// RSASSA-PKCS1-v1_5 over SHA-256(message) (Google Cloud TPM EK/AK CA & RSA TPM2_Quote).
+pub fn verify_rsa_pkcs1_sha256(key: &rsa::PublicKey, message: &[u8], signature: &[u8]) -> Result<(), String> {
+    let key = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(key.clone());
+    let signature = rsa::pkcs1v15::Signature::try_from(signature).map_err(|_| "malformed RSA signature".to_string())?;
+    key.verify(message, &signature).map_err(|_| "the RSASSA-PKCS1-v1_5 signature does not verify".to_string())
 }
 
 fn p384_key(point: &[u8]) -> Result<p384::ecdsa::VerifyingKey, String> {

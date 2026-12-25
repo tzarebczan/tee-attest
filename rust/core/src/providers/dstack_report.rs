@@ -104,6 +104,7 @@ pub fn bundle(provider: &str, request: &Request, roles: &[&str]) -> Result<Bundl
         dstack: Some(DstackWorkload { event_log, app_compose, claimed_compose_hash }),
         gpu: (!gateway && (request.policy.require_gpu || gpu_present)).then_some(gpu_present),
         workload_digest: None,
+        tpm: None,
     })
 }
 

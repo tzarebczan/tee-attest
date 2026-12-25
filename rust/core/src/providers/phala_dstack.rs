@@ -62,6 +62,7 @@ impl ProviderAdapter for PhalaDstack {
             }),
             gpu: None,
             workload_digest: claimed_digest(workload_digest, "phala-dstack")?,
+            tpm: None,
         })
     }
 }

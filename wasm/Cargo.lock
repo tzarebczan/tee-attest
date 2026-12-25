@@ -1160,6 +1160,7 @@ dependencies = [
  "der",
  "hex",
  "hkdf",
+ "p256",
  "p384",
  "rsa",
  "serde",
