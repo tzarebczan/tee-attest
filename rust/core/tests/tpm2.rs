@@ -102,4 +102,52 @@ fn real_gcp_n2d_sev_snp_tpm2_quote_verifies_end_to_end() {
 
     // Sanity check SHA-256 binding matches what we requested.
     assert_eq!(hex::encode(Sha256::digest(REPORT_BYTES)).len(), 64);
+
+    // Expired AK certificate must fail closed (validity checked against Host.now).
+    assert!(verify_tpm2_quote(&ev, REPORT_BYTES, 4_102_444_800, &policy).is_err());
+    // Not-yet-valid AK certificate must also fail closed.
+    assert!(verify_tpm2_quote(&ev, REPORT_BYTES, 1_700_000_000, &policy).is_err());
+}
+
+#[test]
+fn tdx_allow_zero_rtmr2_uki_requires_explicit_pin_and_opt_in() {
+    use std::collections::BTreeMap;
+    use tee_attest_core::model::{MeasurementPolicy, Policy, TdxPolicy};
+
+    let nz = "aa".repeat(48);
+    let zero = "00".repeat(48);
+
+    let make_policy = |allow_uki: bool, rule: BTreeMap<String, String>| Policy {
+        measurements: Some(MeasurementPolicy::Allow(vec![rule])),
+        tdx: TdxPolicy { allow_zero_rtmr2_uki: allow_uki, ..Default::default() },
+        ..Default::default()
+    };
+
+    let with_zero_rtmr2 = BTreeMap::from([
+        ("mr_td".into(), nz.clone()),
+        ("rtmr0".into(), nz.clone()),
+        ("rtmr1".into(), nz.clone()),
+        ("rtmr2".into(), zero.clone()),
+    ]);
+    // Default (opt-in false): rejects all-zero rtmr2.
+    assert!(make_policy(false, with_zero_rtmr2.clone()).require_pinned_guest("tdx").is_err());
+    // Opt-in true with explicit rtmr2 pin and non-zero mr_td/rtmr0/rtmr1: accepted!
+    assert!(make_policy(true, with_zero_rtmr2).require_pinned_guest("tdx").is_ok());
+
+    // Opt-in true with omitted rtmr2: MUST still reject!
+    let omitted_rtmr2 = BTreeMap::from([
+        ("mr_td".into(), nz.clone()),
+        ("rtmr0".into(), nz.clone()),
+        ("rtmr1".into(), nz.clone()),
+    ]);
+    assert!(make_policy(true, omitted_rtmr2).require_pinned_guest("tdx").is_err());
+
+    // Opt-in true with all-zero rtmr1 (unmeasured UKI!): MUST still reject!
+    let zero_rtmr1 = BTreeMap::from([
+        ("mr_td".into(), nz.clone()),
+        ("rtmr0".into(), nz),
+        ("rtmr1".into(), zero.clone()),
+        ("rtmr2".into(), zero),
+    ]);
+    assert!(make_policy(true, zero_rtmr1).require_pinned_guest("tdx").is_err());
 }

@@ -175,7 +175,10 @@ const snpPolicy = struct({
     allowed_products: present(list(string)),
     allowed_signers: present(list(string)),
 });
-const tdxPolicy = struct({ min_tcb_evaluation_data_number: present(u32) });
+const tdxPolicy = struct({
+    min_tcb_evaluation_data_number: present(u32),
+    allow_zero_rtmr2_uki: withDefault(boolean, () => false),
+});
 const measurementRule = (value) => {
     if (!(value instanceof Map))
         throw new Unreadable("a measurement rule is an object");
@@ -192,7 +195,7 @@ const measurementPolicy = (value) => {
     throw new Unreadable('measurements must be "any" or {"allow": [...]}');
 };
 const defaultSnpPolicy = () => ({ allow_migration_agent: false, require_single_socket: false, min_guest_svn: 0 });
-const defaultPolicy = () => ({ allowed_tcb_statuses: ["UpToDate"], optional_checks: [], require_gpu: true, snp: defaultSnpPolicy(), tdx: {} });
+const defaultPolicy = () => ({ allowed_tcb_statuses: ["UpToDate"], optional_checks: [], require_gpu: true, snp: defaultSnpPolicy(), tdx: { allow_zero_rtmr2_uki: false } });
 const workloadLayer = struct({ name: required(string), sha256: required(string), bytes: present(u64) });
 export const workloadManifest = struct({
     schema: required(string),
@@ -208,7 +211,7 @@ const policy = struct({
     require_gpu: withDefault(boolean, () => true),
     max_age_seconds: present(u64),
     snp: withDefault(snpPolicy, defaultSnpPolicy),
-    tdx: withDefault(tdxPolicy, () => ({})),
+    tdx: withDefault(tdxPolicy, () => ({ allow_zero_rtmr2_uki: false })),
     workload_manifest: present(workloadManifest),
 });
 const collateral = struct({
@@ -287,10 +290,20 @@ const GUEST_PINS = [
     { hardware: "sev-snp", all: [], any: ["measurement", "id_key_digest", "author_key_digest"] },
     { hardware: "nitro", all: [], any: ["pcr0", "pcr8"] },
 ];
-function pinsGuest({ all, any }, rule) {
+function pinsGuest({ hardware, all, any }, rule, allowZeroRtmr2Uki) {
     // All zero is what the hardware reports for something that is not there (no ID block, no
     // signing certificate, nothing measured): it is shared by every guest without one.
-    const identifies = (name) => /[^0]/.test((rule.get(name) ?? "").replace(/^0x/, ""));
+    // Exception (explicit opt-in only): on a UKI TDX boot, `rtmr1` measures the entire PE
+    // binary (kernel + initrd + embedded cmdline) and `rtmr2` is genuinely all zero.
+    const identifies = (name) => {
+        const raw = rule.get(name);
+        if (raw === undefined)
+            return false;
+        const hex = raw.replace(/^0x/, "");
+        if (allowZeroRtmr2Uki && hardware === "tdx" && name === "rtmr2")
+            return hex.length > 0;
+        return /[^0]/.test(hex);
+    };
     return all.every(identifies) && (any.length === 0 || any.some(identifies));
 }
 /**
@@ -301,14 +314,15 @@ function pinsGuest({ all, any }, rule) {
  * hardware may stand beside it (one policy for several clouds): it names a measurement this
  * hardware does not have, so it never matches here.
  */
-export function requirePinnedGuest({ measurements }, hardware) {
+export function requirePinnedGuest({ measurements, tdx }, hardware) {
     if (measurements === undefined)
         return;
+    const allowZeroRtmr2Uki = Boolean(tdx?.allow_zero_rtmr2_uki);
     if (measurements !== "any" &&
-        measurements.allow.every((rule) => GUEST_PINS.some((pin) => pinsGuest(pin, rule))) &&
-        measurements.allow.some((rule) => GUEST_PINS.some((pin) => pin.hardware === hardware && pinsGuest(pin, rule))))
+        measurements.allow.every((rule) => GUEST_PINS.some((pin) => pinsGuest(pin, rule, allowZeroRtmr2Uki))) &&
+        measurements.allow.some((rule) => GUEST_PINS.some((pin) => pin.hardware === hardware && pinsGuest(pin, rule, allowZeroRtmr2Uki))))
         return;
-    throw VerifyError.unsupported("a workload digest is written by the guest, so it identifies a workload only in a guest that is pinned: every measurements.allow rule must name mr_td, rtmr0, rtmr1 and rtmr2 (TDX), measurement, id_key_digest or author_key_digest (SEV-SNP), or pcr0 or pcr8 (Nitro), with values that are not all zero (all zero means absent), and at least one rule must do so for the hardware of this evidence");
+    throw VerifyError.unsupported("a workload digest is written by the guest, so it identifies a workload only in a guest that is pinned: every measurements.allow rule must name mr_td, rtmr0, rtmr1 and rtmr2 (TDX; all-zero rtmr2 requires policy.tdx.allow_zero_rtmr2_uki: true and an explicit rtmr2 pin), measurement, id_key_digest or author_key_digest (SEV-SNP), or pcr0 or pcr8 (Nitro), with values that are not all zero (all zero means absent), and at least one rule must do so for the hardware of this evidence");
 }
 /** Refuse a policy that would let a trust anchor fail, or that cannot mean anything. */
 export function validatePolicy(p) {

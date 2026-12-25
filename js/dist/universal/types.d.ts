@@ -1,7 +1,7 @@
 /** Binary values: hex (an optional 0x), or `base64:` and standard base64. Certificates may be PEM. */
 export type Binary = string;
 export type Hex = string;
-export type CheckName = "quote" | "tcb" | "no-debug" | "guest-policy" | "nonce" | "report-data" | "channel-binding" | "signer-binding" | "key-binding" | "tls-observed" | "workload" | "freshness" | "rtmr3" | "compose" | "gpu" | "measurements";
+export type CheckName = "quote" | "tcb" | "no-debug" | "guest-policy" | "nonce" | "report-data" | "channel-binding" | "signer-binding" | "key-binding" | "tls-observed" | "workload" | "freshness" | "rtmr3" | "compose" | "gpu" | "tpm" | "measurements";
 export interface Check {
     name: CheckName;
     ok: boolean;
@@ -43,6 +43,34 @@ export interface SnpTcb {
     microcode?: number;
     fmc?: number;
 }
+export interface Tpm2Evidence {
+    /** Base64 `TPMS_ATTEST` bytes returned by `TPM2_Quote`. */
+    message: string;
+    /** Base64 `TPMT_SIGNATURE` bytes returned by `TPM2_Quote`. */
+    signature: string;
+    /** Base64 DER AK certificate (or PEM). */
+    ak_cert: string;
+    /** Optional base64 DER or PEM intermediate CA certificates. */
+    cert_chain?: string[];
+    /** Quoted SHA-256 PCR values: `{ "0": "<64-hex>", "4": "<64-hex>", ... }`. */
+    pcrs: Record<string, Hex>;
+    /** Optional base64 TCG2 crypto-agile event log (`binary_bios_measurements`). */
+    event_log?: string;
+}
+export interface TpmPolicy {
+    /** Require a valid TPM 2.0 quote bound to `SHA-256(hardware_report_bytes)`. */
+    required?: boolean;
+    /** Expected SHA-256 PCR values (`{ "0": "<64-hex>", "4": "<64-hex>" }`). Implies `required`. */
+    pcrs?: Record<string, Hex>;
+    /** Expected SHA-256 Authenticode digest present in PCR 4 (`EV_EFI_BOOT_SERVICES_APPLICATION`). */
+    expected_pcr4_boot_digest?: Hex;
+    /** Require the TCG2 event log to be present and replay cleanly against every quoted PCR. */
+    require_event_log?: boolean;
+    /** Custom bare-metal/private TPM EK/AK root CA (PEM). Defaults to embedded GCP EK/AK Root CA. */
+    root_ca_pem?: string;
+    /** Direct pin of the AK SubjectPublicKeyInfo SHA-256 (64 lowercase hex), for bare-metal TPMs. */
+    ak_spki_sha256?: Hex;
+}
 export interface Policy {
     /** Intel TCB statuses accepted. Default ["UpToDate"]. */
     allowed_tcb_statuses?: string[];
@@ -67,7 +95,11 @@ export interface Policy {
     tdx?: {
         /** The lowest Intel TCB evaluation the collateral may be from. A quote judged with older collateral fails `tcb`. */
         min_tcb_evaluation_data_number?: number;
+        /** Allow an explicitly pinned all-zero `rtmr2` for Unified Kernel Image (UKI) guests under `workload/v1`. */
+        allow_zero_rtmr2_uki?: boolean;
     };
+    /** Optional TPM 2.0 measured-boot policy (GCP N2D SEV-SNP vTPM and bare-metal TPM 2.0 / COCONUT-SVSM). */
+    tpm?: TpmPolicy;
     /** The layers the workload must be made of. Its digest is what the evidence must be bound to. */
     workload_manifest?: WorkloadManifest;
 }
@@ -108,6 +140,8 @@ export interface CanonicalEvidence {
     app_compose?: string;
     /** The workload digest the guest says it runs, for the workload/v1 binding. */
     workload_digest?: string;
+    /** Optional TPM 2.0 quote + TCG2 event log bound to SHA-256(hardware_report_bytes). */
+    tpm?: Tpm2Evidence;
 }
 export interface Request {
     provider: string;

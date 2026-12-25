@@ -58,6 +58,7 @@ export interface SnpPolicy {
 }
 export interface TdxPolicy {
     min_tcb_evaluation_data_number?: number;
+    allow_zero_rtmr2_uki: boolean;
 }
 export type MeasurementPolicy = "any" | {
     allow: Map<string, string>[];
@@ -192,6 +193,6 @@ export declare const MEASUREMENT_NAMES: readonly string[];
  * hardware may stand beside it (one policy for several clouds): it names a measurement this
  * hardware does not have, so it never matches here.
  */
-export declare function requirePinnedGuest({ measurements }: Policy, hardware: string): void;
+export declare function requirePinnedGuest({ measurements, tdx }: Policy, hardware: string): void;
 /** Refuse a policy that would let a trust anchor fail, or that cannot mean anything. */
 export declare function validatePolicy(p: Policy): void;
