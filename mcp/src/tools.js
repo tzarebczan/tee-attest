@@ -1,4 +1,4 @@
-// The four tools: what each takes, what each answers, and what each tells a model.
+// The five tools: what each takes, what each answers, and what each tells a model.
 //
 // The descriptions are read by models that will act on the answer, so each says what a pass
 // shows and what it does not. Nothing here takes the time, a trust anchor or a provider
@@ -10,6 +10,8 @@ import { adviseLive, adviseVerdict, clean, describeProviders, ERROR_CODES, refus
 
 const text = (description) => ({ type: "string", description });
 
+const WORKLOAD_DIGEST = "The digest of the workload that must run, 64 lowercase hex characters, from a source you trust (a release, a reviewed manifest). Never the one the endpoint reports.";
+
 const EXPECT = {
   type: "object",
   description:
@@ -19,9 +21,34 @@ const EXPECT = {
     report_data: text("TDX and SEV-SNP with the \"raw\" binding: the exact report data you expect, hex, up to 64 bytes (zero padded on the right)."),
     user_data: text("Nitro: the exact user_data you expect, hex."),
     public_key: text("A public key the evidence must commit to, hex."),
-    tls_exporter: text("The RFC 9266 exporter (\"EXPORTER-Channel-Binding\", 32 bytes, hex) of your own TLS 1.3 connection to the endpoint, for the \"channel/v1\" binding."),
+    tls_exporter: text("The RFC 9266 exporter (\"EXPORTER-Channel-Binding\", 32 bytes, hex) of your own TLS 1.3 connection to the endpoint, for the \"channel/v1\" and \"workload/v1\" bindings."),
     tls_spki_sha256: text("near gateways: SHA-256 (hex) of the TLS public key you observed on your connection."),
+    workload_digest: text(`${WORKLOAD_DIGEST} Read by the "workload/v1" binding.`),
   },
+};
+
+const WORKLOAD_MANIFEST = {
+  type: "object",
+  description:
+    "The content-addressed layers the workload must be made of (workload/v1). Its digest must be the expected workload digest, or is the expected one when none is given. Take it from a source you trust, not from the endpoint.",
+  properties: {
+    schema: { type: "string", enum: ["workload/v1"] },
+    baseDigest: text("SHA-256 of the base, 64 lowercase hex characters."),
+    layers: {
+      type: "array",
+      minItems: 1,
+      description: "Lowest first: the order is part of the digest.",
+      items: {
+        type: "object",
+        properties: { name: { type: "string" }, sha256: { type: "string" }, bytes: { type: "integer" } },
+        required: ["name", "sha256"],
+        additionalProperties: false,
+      },
+    },
+    profileDigest: text("Optional: SHA-256 of a profile laid over the layers."),
+  },
+  required: ["schema", "baseDigest", "layers"],
+  additionalProperties: false,
 };
 
 const POLICY = {
@@ -38,12 +65,13 @@ const POLICY = {
     require_gpu: { type: "boolean" },
     max_age_seconds: { type: "integer", description: "Nitro: the document may be at most this old." },
     snp: { type: "object", description: "SEV-SNP: min_tcb, allow_migration_agent, require_single_socket, min_guest_svn, max_vmpl, allowed_products, allowed_signers." },
+    workload_manifest: WORKLOAD_MANIFEST,
   },
 };
 
 const BINDING = {
   anyOf: [{ type: "string" }, { type: "object" }],
-  description: "How the evidence is tied to expect: \"raw\", \"fields\", \"channel/v1\", or a rule {\"hash\": \"sha256\"|\"sha384\"|\"sha512\"|\"none\", \"parts\": [{\"utf8\"}|{\"hex\"}|{\"expect\": \"nonce\"|\"tls_exporter\"|\"public_key\"}]}. Left out: the provider's default.",
+  description: "How the evidence is tied to expect: \"raw\", \"fields\", \"channel/v1\", \"workload/v1\", or a rule {\"hash\": \"sha256\"|\"sha384\"|\"sha512\"|\"none\", \"parts\": [{\"utf8\"}|{\"hex\"}|{\"expect\": \"nonce\"|\"tls_exporter\"|\"public_key\"|\"workload_digest\"}]}. Left out: the provider's default.",
 };
 
 const CHECK = {
@@ -52,7 +80,7 @@ const CHECK = {
   required: ["name", "ok", "optional", "detail"],
 };
 
-const RESULTS = ["ok", "attestation_rejected", "measurements_changed", ...ERROR_CODES];
+const RESULTS = ["ok", "attestation_rejected", "measurements_changed", "workload_digest_missing", "workload_digest_mismatch", ...ERROR_CODES];
 
 const VERDICT = {
   type: "object",
@@ -67,6 +95,7 @@ const VERDICT = {
     checks: { type: "array", items: CHECK },
     facts: { type: "object" },
     measurements: { type: "object", additionalProperties: { type: "string" } },
+    workload_digest: { type: "string", description: "The workload digest the evidence is bound to and the caller pinned. Only when ok." },
     error: {
       type: "object",
       properties: {
@@ -187,7 +216,7 @@ const DEFINITIONS = [
           type: "object",
           description: "The universal request. Fields other than these are refused.",
           properties: {
-            provider: text("A provider id from list_providers, e.g. \"aws-nitro\", \"gcp-cvm\", \"phala-dstack\", \"sandbox\", \"custom\"."),
+            provider: text("A provider id from list_providers, e.g. \"aws-nitro\", \"gcp-cvm\", \"phala-dstack\", \"sandbox\", \"browser-tee\", \"custom\"."),
             evidence: { type: "object", description: "The evidence in that provider's shape (see list_providers), bytes as hex or as base64 with a \"base64:\" prefix." },
             expect: EXPECT,
             policy: POLICY,
@@ -198,6 +227,30 @@ const DEFINITIONS = [
         },
       },
       required: ["request"],
+      additionalProperties: false,
+    },
+    outputSchema: VERDICT_OUTPUT,
+    annotations: { ...READ_ONLY, openWorldHint: true },
+  },
+  {
+    name: "verify_attestation",
+    title: "Verify attestation evidence and the workload it runs",
+    description:
+      "The check of verify_enclave with the fields at the top level, and with the workload to expect: use it for \"browser-tee\", and for any provider (GCP, AWS Nitro, Phala/dstack, Tank, sandbox, custom) whose guest binds a workload digest into its evidence. Give expected_workload_digest, workload_manifest, or both; the \"workload/v1\" binding is then the default, and it needs expect.tls_exporter, expect.nonce and expect.public_key (the session's 32-byte key), and evidence.workload_digest (the digest the endpoint answered with). " +
+      "policy.measurements must pin the guest itself: the guest writes the digest, so \"any\" is refused with a workload. Act on safe_to_send_secrets in the answer. A valid manifest never makes up for hardware evidence that fails. The time and the trust anchors are this server's and cannot be passed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: text("A provider id from list_providers, e.g. \"browser-tee\", \"gcp-cvm\", \"aws-nitro\", \"phala-dstack\", \"tank\", \"sandbox\", \"custom\"."),
+        evidence: { type: "object", description: "The evidence in that provider's shape (see list_providers), with workload_digest for a workload check." },
+        expected_workload_digest: text(WORKLOAD_DIGEST),
+        workload_manifest: WORKLOAD_MANIFEST,
+        expect: EXPECT,
+        policy: POLICY,
+        binding: BINDING,
+        collateral: { type: "object", description: "Vendor collateral you already hold. Leave it out and this server fetches it." },
+      },
+      required: ["provider", "evidence", "expect", "policy"],
       additionalProperties: false,
     },
     outputSchema: VERDICT_OUTPUT,
@@ -281,6 +334,16 @@ function quoteRequest(args) {
         ? { snp: { report: args.report, ...(args.certs && args.certs.length > 0 ? { certs: args.certs } : {}) } }
         : { nitro: { document: args.document } };
   return { request: { provider: "custom", evidence, expect: args.expect, policy: args.policy, ...(args.binding !== undefined ? { binding: args.binding } : {}) } };
+}
+
+/** verify_attestation's arguments as a universal request, or the reason they are not one. */
+function attestationRequest({ expected_workload_digest: digest, workload_manifest: manifest, ...request }) {
+  if (digest !== undefined && request.expect.workload_digest !== undefined) return { wrong: "give expected_workload_digest or expect.workload_digest, not both" };
+  if (manifest !== undefined && request.policy.workload_manifest !== undefined) return { wrong: "give workload_manifest or policy.workload_manifest, not both" };
+  const expect = { ...request.expect, ...(digest !== undefined ? { workload_digest: digest } : {}) };
+  const policy = { ...request.policy, ...(manifest !== undefined ? { workload_manifest: manifest } : {}) };
+  const pinned = expect.workload_digest !== undefined || policy.workload_manifest !== undefined;
+  return { request: { ...request, expect, policy, ...(pinned && request.binding === undefined ? { binding: "workload/v1" } : {}) } };
 }
 
 const LIVE_CAVEATS = {
@@ -410,6 +473,10 @@ export function createTools({ verifier, fetches, attest, apiKeys = {}, attestTim
       return { structured: { providers, custom_trust_anchors: verifier.customAnchors }, text: describeProviders(providers, { customAnchors: verifier.customAnchors }), isError: false };
     },
     verify_enclave: ({ request }) => verdictTool(request),
+    verify_attestation: (args) => {
+      const { request, wrong } = attestationRequest(args);
+      return wrong ? refused(wrong, args.provider) : verdictTool(request);
+    },
     verify_quote: (args) => {
       const { request, wrong } = quoteRequest(args);
       return wrong ? refused(wrong, "custom") : verdictTool(request);
@@ -421,6 +488,7 @@ export function createTools({ verifier, fetches, attest, apiKeys = {}, attestTim
   const misfit = {
     list_providers: (message) => ({ structured: undefined, text: `The call was refused (unsupported_request): ${message}. list_providers takes no arguments.`, isError: true }),
     verify_enclave: (message) => refused(message),
+    verify_attestation: (message) => refused(message),
     verify_quote: (message) => refused(message, "custom"),
     verify_provider: (message) =>
       adviseLive({ verified: false, safe_to_send_secrets: false, provider: "", model: "", result: "unsupported_request", trust_anchors: "production", enclaves: [], failures: [], caveats: [], error: { code: "unsupported_request", message, retryable: false }, next_step: "Pass provider (\"near\" or \"venice\") and model, both strings, and nothing else. API keys, the time and the trust anchors are this server's and cannot be passed in a call." }),

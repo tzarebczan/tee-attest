@@ -4,19 +4,20 @@
 // when it fails it is the only check: nothing the evidence says is read as fact before the
 // vendor's signature holds.
 
-import { type Expected, bindingName, evaluateBinding, parseExpected, validateBinding } from "./bindings.ts";
+import { type Expected, bindingName, commitsToWorkload, evaluateBinding, parseExpected, validateBinding } from "./bindings.ts";
 import { type DstackEvent, EventLogError, composeHashOf, decodeEventLog, eventValue, replayRtmr3 } from "./dstack.ts";
 import { certificates, hexDecode, hexEncode, shortHex } from "./encoding.ts";
 import { tls13ExporterBytes } from "./exporter.ts";
 import { HARDWARE_KINDS, HardwareError, type HardwareEvidence, type HardwareFacts, type Inspection as HardwareInspection } from "./hardware.ts";
 import { JsonError, parseJson } from "./json.ts";
-import { BINDING_CHECKS, type Host, type Policy, type Request, Unreadable, VerifyError, call as readCall, exporterCall, hostOnly, validatePolicy } from "./model.ts";
+import { BINDING_CHECKS, type Host, type Policy, type Request, Unreadable, VerifyError, call as readCall, exporterCall, hostOnly, requirePinnedGuest, validatePolicy, workloadDigestCall } from "./model.ts";
 import * as nitro from "./nitro.ts";
 import { type Adapter, type Bundle, type DstackWorkload, findProvider, listProviders } from "./providers.ts";
 import * as snp from "./snp.ts";
 import * as tdx from "./tdx.ts";
 import { AMD_ARK_SPKI_SHA256, AWS_NITRO_ROOT_DER_SHA256, amdRoots, intelRoot, nitroRoots } from "./trust.ts";
 import type { Check, CheckName, ErrorInfo, Inspection, ProviderInfo, Verdict, VersionInfo } from "./types.ts";
+import { type WorkloadClaim, judgeWorkload, validateManifest, workloadDigest } from "./workload.ts";
 
 /** The package version: this implementation has no version of its own. */
 export const ENGINE = { name: "tee-attest-js", version: "0.1.0" } as const;
@@ -34,13 +35,35 @@ function failed(provider: string, error: VerifyError): Verdict {
 interface Prepared {
   bundle: Bundle;
   expected: Expected;
+  /** Set when the binding commits to a workload digest. */
+  workload?: WorkloadClaim;
+}
+
+/** What the request pins and what the evidence names, for a binding that commits to a workload. */
+function workloadClaim(bundle: Bundle, request: Request): WorkloadClaim | undefined {
+  const given = request.policy.workload_manifest;
+  const manifest = given === undefined ? undefined : workloadDigest(given);
+  if (!commitsToWorkload(bundle.binding)) {
+    if (manifest === undefined) return undefined;
+    throw VerifyError.unsupported(`policy.workload_manifest is not checked by the ${bindingName(bundle.binding)} binding of this request; remove it or use the workload/v1 binding`);
+  }
+  requirePinnedGuest(request.policy);
+  const pinned = request.expect.workload_digest ?? manifest;
+  const observed = bundle.workloadDigest;
+  return { ...(pinned !== undefined ? { pinned } : {}), ...(manifest !== undefined ? { manifest } : {}), ...(observed !== undefined ? { observed } : {}) };
 }
 
 function prepare(adapter: Adapter, request: Request): Prepared {
   validatePolicy(request.policy);
+  if (request.policy.workload_manifest !== undefined) validateManifest(request.policy.workload_manifest);
   const bundle = adapter.bundle(request);
   const expected = parseExpected(request.expect);
   validateBinding(bundle.binding, expected, bundle.hardware.kind);
+  const workload = workloadClaim(bundle, request);
+  // The hash is checked over the digest the evidence names, so that a guest running another
+  // workload is told apart from evidence bound to nobody. `workload` compares it with the pin.
+  const hashed = workload?.observed ?? workload?.pinned;
+  if (hashed !== undefined) expected.workload_digest = hexDecode(hashed)!;
   if (bundle.dstack && bundle.hardware.kind !== "tdx") throw VerifyError.unsupported("a dstack workload needs a TDX quote");
   if (request.policy.max_age_seconds !== undefined && bundle.hardware.kind !== "nitro") {
     throw VerifyError.unsupported(
@@ -54,7 +77,7 @@ function prepare(adapter: Adapter, request: Request): Prepared {
       collateral.snp_certs.forEach((text, i) => bundle.hardware.certs.push(...certificates(`collateral.snp_certs[${i}]`, text)));
     }
   }
-  return { bundle, expected };
+  return { bundle, expected, ...(workload ? { workload } : {}) };
 }
 
 async function verifyHardware(evidence: HardwareEvidence, host: Host): Promise<HardwareFacts> {
@@ -217,7 +240,7 @@ function sorted(measurements: Record<string, string>): Record<string, string> {
 }
 
 async function judge(adapter: Adapter, request: Request, host: Host): Promise<Verdict> {
-  const { bundle, expected } = prepare(adapter, request);
+  const { bundle, expected, workload: claim } = prepare(adapter, request);
   const policy = request.policy;
   const kind = bundle.hardware.kind;
   // Said for every verdict about this hardware, a rejection included: which roots judged it.
@@ -261,6 +284,11 @@ async function judge(adapter: Adapter, request: Request, host: Host): Promise<Ve
   const outcomes = evaluateBinding(bundle.binding, expected, facts);
   if (!outcomes.some(([name]) => BINDING_CHECKS.includes(name))) add("nonce", false, "the evidence is bound to nothing the caller expects and could be a replay");
   for (const [name, ok, detail] of outcomes) add(name, ok, detail);
+  const workload = claim && judgeWorkload(claim, outcomes.every(([, ok]) => ok));
+  if (workload) {
+    if ("digest" in workload) add("workload", true, `the evidence is bound to the pinned workload digest ${shortHex(workload.digest)}`);
+    else add("workload", false, workload.why);
+  }
   freshness(facts, policy, host, add);
 
   const measurements = { ...facts.measurements };
@@ -275,6 +303,8 @@ async function judge(adapter: Adapter, request: Request, host: Host): Promise<Ve
   verdict.ok = failedChecks.length === 0;
   // SPEC §6: rejected only for the software, decided from the check names.
   verdict.result = failedChecks.length === 0 ? "ok" : failedChecks.every((name) => name === "measurements") ? "measurements_changed" : "attestation_rejected";
+  if (workload && "result" in workload && failedChecks.length === 1 && failedChecks[0] === "workload") verdict.result = workload.result;
+  if (workload && "digest" in workload && verdict.ok) verdict.workload_digest = workload.digest;
   verdict.checks = checks;
   verdict.facts = facts.facts;
   verdict.measurements = sorted(measurements);
@@ -347,6 +377,17 @@ export function exporterCallJson(text: string): { value: string } | { error: Err
   }
 }
 
+export function workloadDigestCallJson(text: string): { value: string } | { error: ErrorInfo } {
+  const parsed = read(text, workloadDigestCall);
+  if ("why" in parsed) return { error: errorInfo(unparsed(parsed.why)) };
+  try {
+    return { value: workloadDigest(parsed.value.manifest) };
+  } catch (error) {
+    if (!(error instanceof VerifyError)) throw error;
+    return { error: errorInfo(error) };
+  }
+}
+
 export function version(): VersionInfo {
   return {
     engine: { ...ENGINE },
@@ -361,7 +402,7 @@ export function version(): VersionInfo {
 
 /**
  * The JSON interface every surface shares (UNIVERSAL §10): `op` is `verify`, `inspect`,
- * `providers`, `tls13_exporter` or `version`, and `text` is the call as JSON text. A call that
+ * `providers`, `tls13_exporter`, `workload_digest` or `version`, and `text` is the call as JSON text. A call that
  * does not parse is an `unsupported_request` error; for `verify` that is a verdict that is not ok.
  */
 export async function callText(op: string, text: string): Promise<unknown> {
@@ -385,6 +426,8 @@ export async function callText(op: string, text: string): Promise<unknown> {
       return providersCall(text);
     case "tls13_exporter":
       return exporterCallJson(text);
+    case "workload_digest":
+      return workloadDigestCallJson(text);
     case "version":
       return version();
     default:

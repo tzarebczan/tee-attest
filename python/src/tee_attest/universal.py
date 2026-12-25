@@ -193,7 +193,7 @@ class UniversalEngine:
     def call(self, op: str, input: object = None) -> Any:
         """One call with a JSON value in and a JSON value out.
 
-        ``op`` is ``verify``, ``inspect``, ``providers``, ``tls13_exporter`` or ``version``. An
+        ``op`` is ``verify``, ``inspect``, ``providers``, ``tls13_exporter``, ``workload_digest`` or ``version``. An
         input that ``json`` cannot encode raises its ``TypeError`` or ``ValueError`` before the
         engine is called.
         """
@@ -252,6 +252,17 @@ class UniversalEngine:
         value = answer.get("value")
         if not isinstance(value, str):
             raise UniversalEngineError("the engine's answer to tls13_exporter has no value")
+        return value
+
+    def compute_workload_digest(self, manifest: dict[str, Any]) -> str:
+        """The digest of a ``workload/v1`` manifest: what a guest binds into its evidence and a caller pins."""
+        answer = self._call_object("workload_digest", {"manifest": manifest})
+        refused = _refused(answer)
+        if refused is not None:
+            raise UniversalEngineError(refused)
+        value = answer.get("value")
+        if not isinstance(value, str):
+            raise UniversalEngineError("the engine's answer to workload_digest has no value")
         return value
 
     def version(self) -> dict[str, Any]:

@@ -77,6 +77,7 @@ adapters (UNIVERSAL §9) and what each has actually been tested with, as of 2026
 | `gcp-cvm` | TDX, SEV-SNP | a genuine AMD Milan report and a genuine TDX quote of the same formats; **not** evidence captured on Google Cloud | preview |
 | `tank` | TDX, SEV-SNP | synthetic SEV-SNP evidence in the real format; **not** a Tank Machine on real hardware | preview |
 | `sandbox` | TDX, SEV-SNP, Nitro | synthetic evidence bound to real TLS 1.3 connections, including a relay in the middle; **not** a sandbox on real hardware | preview |
+| `browser-tee` | TDX, SEV-SNP, Nitro | synthetic evidence with the report data browser-tee guests compute; **not** a recorded browser-tee session | preview |
 
 Gaps of the engine as a whole (each adapter's own are listed by the `providers` operation):
 
@@ -93,6 +94,10 @@ Gaps of the engine as a whole (each adapter's own are listed by the `providers` 
 - **`gcp-cvm` on a stock image** has no workload measurement below the firmware and kernel:
   nothing extends RTMR3 (TDX) and the SNP launch measurement covers the firmware. Bind the
   workload yourself (a measured image, or the report data).
+- **A workload digest is the guest's word** (UNIVERSAL §8.3), so the engine asks for a pinned guest
+  beside it. It cannot see whether the pinned measurements cover the disk. They do on TDX with a
+  dm-verity root hash in the measured command line; on Google Cloud SEV-SNP they cover the
+  firmware only, and on a writable root disk whoever controls the disk can claim any digest.
 - **The vTPM path of Google's `go-tpm-tools`** (a TPM quote that carries the TEE report) is
   not read. Pass the TEE report itself (`configfs-tsm` `outblob`, and `auxblob` for SEV-SNP).
 - **A browser page cannot use `channel/v1`**: `fetch` does not expose the TLS exporter. A

@@ -17,7 +17,7 @@ WASM = ROOT / "wasm" / "pkg" / "tee_attest.wasm"
 VECTORS = ROOT / "spec" / "vectors" / "universal"
 
 # Each file and the least number of vectors it must hold, so an emptied file cannot pass.
-VECTOR_FILES = {"snp.json": 74, "nitro.json": 58, "tdx.json": 31, "bindings.json": 39, "providers.json": 42}
+VECTOR_FILES = {"snp.json": 74, "nitro.json": 58, "tdx.json": 31, "bindings.json": 39, "providers.json": 42, "workload.json": 72}
 ERROR_RESULTS = ("evidence_malformed", "unsupported_request", "verifier_unavailable")
 
 # A key that is not there. JSON null is a value and must not be taken for it.
@@ -81,7 +81,7 @@ def disagreements(vector, answer):
         if expect.get("checks") is not None:
             checks = at(answer, "checks")
             differ("checks", [[c["name"], outcome(c)] for c in ([] if checks is MISSING else checks)], expect["checks"])
-        for key in ("hardware", "binding", "trust_anchors"):
+        for key in ("hardware", "binding", "trust_anchors", "workload_digest"):
             if key in expect:
                 differ(key, at(answer, key), expect[key])
         for key, value in (expect.get("facts") or {}).items():
@@ -400,6 +400,13 @@ def test_the_exporter_helper_matches_openssls_values(engine):
     assert engine.tls13_exporter(hash="sha384", exporter_master_secret=vector["input"]["exporter_master_secret"]) == vector["expect"]["value"]["value"]
     with pytest.raises(UniversalEngineError, match="sha256 or sha384"):
         engine.tls13_exporter(hash="md5", exporter_master_secret=vector["input"]["exporter_master_secret"])
+
+
+def test_the_workload_digest_helper_matches_the_vectors(engine):
+    vector = vector_named("workload.json", "digest-fixed-value")
+    assert engine.compute_workload_digest(vector["input"]["manifest"]) == vector["expect"]["value"]["value"]
+    with pytest.raises(UniversalEngineError, match="layers"):
+        engine.compute_workload_digest({**vector["input"]["manifest"], "layers": []})
 
 
 def test_the_module_is_found_by_argument_then_environment_then_checkout(monkeypatch, tmp_path):

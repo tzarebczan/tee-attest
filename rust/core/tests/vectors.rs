@@ -48,7 +48,7 @@ fn disagreements(vector: &Value) -> Vec<String> {
                 let got: Vec<Value> = answer["checks"].as_array().into_iter().flatten().map(|c| json!([c["name"], outcome(c)])).collect();
                 differ("checks", &json!(got), checks);
             }
-            for key in ["hardware", "binding", "trust_anchors"] {
+            for key in ["hardware", "binding", "trust_anchors", "workload_digest"] {
                 if let Some(want) = expect.get(key) {
                     differ(key, &answer[key], want);
                 }
@@ -121,6 +121,11 @@ fn binding_vectors() {
 #[test]
 fn provider_vectors() {
     run("providers.json", 42);
+}
+
+#[test]
+fn workload_vectors() {
+    run("workload.json", 72);
 }
 
 /// The harness itself: a vector whose expectation is wrong must be reported, or a green run

@@ -59,6 +59,21 @@ carries a stack trace. Only fresh raw collateral is publicly cacheable.
 A caller that sends its own collateral for a hardware kind gets a verdict on that collateral:
 the router does not complete or replace it.
 
+A content-addressed workload (spec §8.3) goes in the same request, for `browser-tee` or any
+provider with `"binding": "workload/v1"`:
+
+```jsonc
+{ "receipt": true,
+  "request": {
+    "provider": "browser-tee",
+    "evidence": { "snp": { "report": "…", "certs": ["…"] }, "workload_digest": "…" },   // the digest the guest answered with
+    "expect": { "tls_exporter": "…", "nonce": "…", "public_key": "…", "workload_digest": "…" },
+    "policy": { "measurements": { "allow": [{ "measurement": "…" }] },
+                "workload_manifest": { "schema": "workload/v1", "baseDigest": "…", "layers": [{ "name": "…", "sha256": "…" }] } } } }
+```
+
+The receipt's `workload_digest` is the verified one, and `null` in any other receipt.
+
 ## Raw collateral
 
 ```js

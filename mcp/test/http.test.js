@@ -92,7 +92,7 @@ describe("Streamable HTTP with the SDK's client", () => {
     assert.equal(client.getServerVersion().name, "tee-attest-mcp");
     assert.equal(client.transport.sessionId, undefined, "the server keeps no session");
     assert.equal(client.transport.protocolVersion, "2025-11-25");
-    assert.equal((await client.listTools()).tools.length, 4);
+    assert.equal((await client.listTools()).tools.length, 5);
     assert.deepEqual(await client.ping(), {});
   });
 
@@ -432,7 +432,7 @@ describe("Streamable HTTP, asked by hand", () => {
       assert.equal(response.status, 200);
       const answers = await response.json();
       assert.deepEqual(answers.map((answer) => answer.id), [1, 2]);
-      assert.equal(answers[1].result.tools.length, 4);
+      assert.equal(answers[1].result.tools.length, 5);
     }
     for (const version of ["2025-06-18", "2025-11-25"]) {
       const response = await post(server.url, batch, { "mcp-protocol-version": version });

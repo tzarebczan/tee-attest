@@ -10,7 +10,7 @@ use crate::model::Request;
 
 pub struct Sandbox;
 
-const OFFERED: [&str; 2] = ["channel/v1", "rule"];
+const OFFERED: [&str; 3] = ["channel/v1", "workload/v1", "rule"];
 
 impl ProviderAdapter for Sandbox {
     fn info(&self) -> ProviderInfo {
@@ -19,7 +19,7 @@ impl ProviderAdapter for Sandbox {
             title: "Confidential sandbox (attested TLS)".into(),
             status: "preview",
             hardware: kinds(&["tdx", "sev-snp", "nitro"]),
-            evidence: "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, fetched over the TLS connection that is being bound".into(),
+            evidence: "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, fetched over the TLS connection that is being bound, and workload_digest for the workload/v1 binding".into(),
             bindings: kinds(&OFFERED),
             gaps: vec![
                 "The caller must compute the TLS exporter on its own connection. A browser page cannot (fetch does not expose it); a server runtime can.".into(),
@@ -31,7 +31,7 @@ impl ProviderAdapter for Sandbox {
     }
 
     fn bundle(&self, request: &Request) -> Result<Bundle, VerifyError> {
-        let (hardware, dstack) = canonical(&request.evidence, &self.info().hardware, "sandbox")?;
-        Ok(Bundle { hardware, binding: Binding::resolve(request.binding.as_ref(), &OFFERED, "sandbox")?, dstack, gpu: None })
+        let evidence = canonical(&request.evidence, &self.info().hardware, "sandbox")?;
+        Ok(evidence.bundle(Binding::resolve(request.binding.as_ref(), &OFFERED, "sandbox")?))
     }
 }

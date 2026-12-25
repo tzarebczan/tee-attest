@@ -97,7 +97,7 @@ export function createRouter(options) {
   const defaultRetry = options.retryAfterSeconds ?? 30;
   const receipts = options.receipts;
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
-  const verdicts = { ok: 0, attestation_rejected: 0, measurements_changed: 0, evidence_malformed: 0, unsupported_request: 0, verifier_unavailable: 0 };
+  const verdicts = { ok: 0, attestation_rejected: 0, measurements_changed: 0, workload_digest_missing: 0, workload_digest_mismatch: 0, evidence_malformed: 0, unsupported_request: 0, verifier_unavailable: 0 };
 
   const stats = () => ({ collateral: verifier.stats(), verdicts: { ...verdicts } });
 

@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 const dir = new URL("../../spec/vectors/universal/", import.meta.url);
 
 /** Each file and the least number of vectors it must hold, so an emptied file cannot pass. */
-export const VECTOR_FILES = { "snp.json": 76, "nitro.json": 58, "tdx.json": 31, "bindings.json": 39, "providers.json": 44 };
+export const VECTOR_FILES = { "snp.json": 76, "nitro.json": 58, "tdx.json": 31, "bindings.json": 39, "providers.json": 44, "workload.json": 72 };
 
 export function loadVectors(file) {
   const { vectors } = JSON.parse(readFileSync(new URL(file, dir), "utf8"));
@@ -33,7 +33,7 @@ export function disagreements(vector, answer) {
     differ("result", answer.result, expect.result);
     differ("ok", answer.ok, expect.result === "ok");
     if (expect.checks) differ("checks", (answer.checks ?? []).map((c) => [c.name, outcome(c)]), expect.checks);
-    for (const key of ["hardware", "binding", "trust_anchors"]) if (expect[key] !== undefined) differ(key, answer[key], expect[key]);
+    for (const key of ["hardware", "binding", "trust_anchors", "workload_digest"]) if (expect[key] !== undefined) differ(key, answer[key], expect[key]);
     for (const [key, value] of Object.entries(expect.facts ?? {})) differ(`facts.${key}`, answer.facts?.[key], value);
     for (const [key, value] of Object.entries(expect.measurements ?? {})) differ(`measurements.${key}`, answer.measurements?.[key], value);
     if (expect.needs) differ("needs", answer.error?.needs, expect.needs);

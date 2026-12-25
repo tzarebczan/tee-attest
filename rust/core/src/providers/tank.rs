@@ -13,7 +13,7 @@ use crate::model::Request;
 
 pub struct Tank;
 
-const OFFERED: [&str; 3] = ["raw", "channel/v1", "rule"];
+const OFFERED: [&str; 4] = ["raw", "channel/v1", "workload/v1", "rule"];
 
 impl ProviderAdapter for Tank {
     fn info(&self) -> ProviderInfo {
@@ -22,7 +22,7 @@ impl ProviderAdapter for Tank {
             title: "Tank Machines".into(),
             status: "preview",
             hardware: kinds(&["tdx", "sev-snp"]),
-            evidence: "{ tdx: { quote }, event_log?, app_compose? } or { snp: { report, certs | cert_table } }".into(),
+            evidence: "{ tdx: { quote }, event_log?, app_compose? } or { snp: { report, certs | cert_table } }, and workload_digest for the workload/v1 binding".into(),
             bindings: kinds(&OFFERED),
             gaps: vec![
                 "Not yet run against a Tank Machine on real hardware.".into(),
@@ -33,7 +33,7 @@ impl ProviderAdapter for Tank {
     }
 
     fn bundle(&self, request: &Request) -> Result<Bundle, VerifyError> {
-        let (hardware, dstack) = canonical(&request.evidence, &self.info().hardware, "tank")?;
-        Ok(Bundle { hardware, binding: Binding::resolve(request.binding.as_ref(), &OFFERED, "tank")?, dstack, gpu: None })
+        let evidence = canonical(&request.evidence, &self.info().hardware, "tank")?;
+        Ok(evidence.bundle(Binding::resolve(request.binding.as_ref(), &OFFERED, "tank")?))
     }
 }

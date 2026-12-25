@@ -2,7 +2,7 @@
 //! (`GetAttestationDocument`), a COSE_Sign1. The enclave chooses `nonce`, `public_key` and
 //! `user_data` when it asks for the document.
 
-use super::{Bundle, ProviderAdapter, ProviderInfo, kinds};
+use super::{Bundle, ProviderAdapter, ProviderInfo, claimed_digest, kinds};
 use crate::bindings::Binding;
 use crate::error::VerifyError;
 use crate::hardware::HardwareEvidence;
@@ -11,12 +11,14 @@ use serde::Deserialize;
 
 pub struct AwsNitro;
 
-const OFFERED: [&str; 3] = ["fields", "channel/v1", "rule"];
+const OFFERED: [&str; 4] = ["fields", "channel/v1", "workload/v1", "rule"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Evidence {
     document: String,
+    #[serde(default)]
+    workload_digest: Option<String>,
 }
 
 impl ProviderAdapter for AwsNitro {
@@ -26,7 +28,7 @@ impl ProviderAdapter for AwsNitro {
             title: "AWS Nitro Enclaves".into(),
             status: "supported",
             hardware: kinds(&["nitro"]),
-            evidence: "{ document } with the COSE_Sign1 attestation document (base64 needs the \"base64:\" prefix)".into(),
+            evidence: "{ document } with the COSE_Sign1 attestation document (base64 needs the \"base64:\" prefix), and workload_digest for the workload/v1 binding".into(),
             bindings: kinds(&OFFERED),
             gaps: vec![
                 "PCR values say which enclave image runs only if you built or reviewed that image: pin pcr0, pcr1, pcr2 (and pcr8 for a signed image) with an allow rule.".into(),
@@ -49,6 +51,7 @@ impl ProviderAdapter for AwsNitro {
             binding: Binding::resolve(request.binding.as_ref(), &OFFERED, "aws-nitro")?,
             dstack: None,
             gpu: None,
+            workload_digest: claimed_digest(evidence.workload_digest, "aws-nitro")?,
         })
     }
 }

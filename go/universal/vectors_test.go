@@ -25,7 +25,7 @@ const (
 var vectorFiles = []struct {
 	name    string
 	atLeast int
-}{{"snp.json", 74}, {"nitro.json", 58}, {"tdx.json", 31}, {"bindings.json", 39}, {"providers.json", 42}}
+}{{"snp.json", 74}, {"nitro.json", 58}, {"tdx.json", 31}, {"bindings.json", 39}, {"providers.json", 42}, {"workload.json", 72}}
 
 var errorResults = []string{"evidence_malformed", "unsupported_request", "verifier_unavailable"}
 
@@ -206,7 +206,7 @@ func disagreements(v vector, answer any) []string {
 			}
 			differ("checks", got, want)
 		}
-		named("hardware", "binding", "trust_anchors")
+		named("hardware", "binding", "trust_anchors", "workload_digest")
 		for key, want := range object("facts") {
 			differ("facts."+key, at(answer, "facts", key), want)
 		}
@@ -412,5 +412,24 @@ func TestTheHarnessTellsJSONValuesApart(t *testing.T) {
 	missing := edited(func(_, facts map[string]any) { delete(facts, "public_key") })
 	if wrong := disagreements(null, missing); !reports(wrong, "facts.public_key:") {
 		t.Errorf("a missing fact was taken for null: %v", wrong)
+	}
+}
+
+func TestComputeWorkloadDigestMatchesTheVectorsAndRefusesAMalformedManifest(t *testing.T) {
+	e := engine(t)
+	v := vectorNamed(t, "workload.json", "digest-fixed-value")
+	var input struct {
+		Manifest map[string]any `json:"manifest"`
+	}
+	if err := json.Unmarshal(v.Input, &input); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := e.ComputeWorkloadDigest(context.Background(), input.Manifest)
+	if want := at(v.Expect, "value", "value"); err != nil || digest != want {
+		t.Fatalf("want %v, got %q, %v", want, digest, err)
+	}
+	input.Manifest["layers"] = []any{}
+	if digest, err := e.ComputeWorkloadDigest(context.Background(), input.Manifest); err == nil {
+		t.Fatalf("a manifest without layers has the digest %q", digest)
 	}
 }

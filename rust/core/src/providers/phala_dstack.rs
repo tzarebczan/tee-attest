@@ -2,7 +2,7 @@
 //! runtime event log and app compose. dstack leaves the 64 bytes of report data to the app,
 //! so the caller states what it expects: the exact bytes (`raw`), or a hash rule.
 
-use super::{Bundle, DstackWorkload, ProviderAdapter, ProviderInfo, kinds};
+use super::{Bundle, DstackWorkload, ProviderAdapter, ProviderInfo, claimed_digest, kinds};
 use crate::bindings::Binding;
 use crate::error::VerifyError;
 use crate::hardware::HardwareEvidence;
@@ -11,7 +11,7 @@ use serde_json::Value;
 
 pub struct PhalaDstack;
 
-const OFFERED: [&str; 3] = ["raw", "channel/v1", "rule"];
+const OFFERED: [&str; 4] = ["raw", "channel/v1", "workload/v1", "rule"];
 
 impl ProviderAdapter for PhalaDstack {
     fn info(&self) -> ProviderInfo {
@@ -20,7 +20,7 @@ impl ProviderAdapter for PhalaDstack {
             title: "Phala Cloud / dstack".into(),
             status: "preview",
             hardware: kinds(&["tdx"]),
-            evidence: "{ quote, event_log, app_compose } as the dstack guest agent returns them (GetQuote, Info); event_log and app_compose may instead sit in tcb_info. Other fields are ignored."
+            evidence: "{ quote, event_log, app_compose } as the dstack guest agent returns them (GetQuote, Info); event_log and app_compose may instead sit in tcb_info. workload_digest goes with the workload/v1 binding. Other fields are ignored."
                 .into(),
             bindings: kinds(&OFFERED),
             gaps: vec![
@@ -54,6 +54,10 @@ impl ProviderAdapter for PhalaDstack {
                 claimed_compose_hash: None,
             }),
             gpu: None,
+            workload_digest: claimed_digest(
+                evidence.get("workload_digest").and_then(Value::as_str).map(str::to_string),
+                "phala-dstack",
+            )?,
         })
     }
 }

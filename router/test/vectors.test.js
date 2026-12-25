@@ -39,10 +39,10 @@ test("every shared vector is either run over HTTP or of a kind the API does not 
   // The files grow: these are the counts when this test was written, as lower bounds.
   assert.ok(vectors.length >= 211, `only ${vectors.length} vectors`);
   assert.ok(byOp.verify.length >= 199, `only ${byOp.verify.length} verify vectors`);
-  assert.deepEqual(Object.keys(byOp).sort(), ["inspect", "providers", "tls13_exporter", "verify"]);
-  // inspect has no route that returns its summary, and the exporter is a helper for callers:
+  assert.deepEqual(Object.keys(byOp).sort(), ["inspect", "providers", "tls13_exporter", "verify", "workload_digest"]);
+  // inspect has no route that returns its summary, and the other two are helpers for callers:
   // those are run against the engine in wasm/test, not here.
-  assert.equal(vectors.length - byOp.verify.length - byOp.providers.length, byOp.inspect.length + byOp.tls13_exporter.length);
+  assert.equal(vectors.length - byOp.verify.length - byOp.providers.length, byOp.inspect.length + byOp.tls13_exporter.length + byOp.workload_digest.length);
 });
 
 test("every verify vector gets the verdict the spec demands over POST /v1/verify", async (t) => {

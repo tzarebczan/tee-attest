@@ -12,6 +12,7 @@ import { type Json, JsonError, asString, field, isObject, parseJson } from "./js
 import { type Host, type ProviderDescriptor, type Reader, type Request, Unreadable, VerifyError, anyValue, list, maybe, required, string, struct, withDefault } from "./model.ts";
 import { certTable } from "./snp.ts";
 import type { ProviderInfo } from "./types.ts";
+import { isDigest } from "./workload.ts";
 import { Cert } from "./x509.ts";
 
 /** What a dstack workload adds to a TDX quote (SPEC §5.8, §5.9). */
@@ -30,6 +31,8 @@ export interface Bundle {
   dstack?: DstackWorkload;
   /** Set when the provider's evidence should carry GPU evidence: whether it does. Adds the `gpu` check. */
   gpu?: boolean;
+  /** The workload digest the guest says it runs: a claim, until the binding commits to it and it is the pinned one. */
+  workloadDigest?: string;
 }
 
 export interface Adapter {
@@ -54,6 +57,14 @@ interface CanonicalEvidence {
   nitro?: { document: string };
   event_log?: Json;
   app_compose?: string;
+  workload_digest?: string;
+}
+
+/** The digest a guest says it runs. One that is not a digest is malformed evidence. */
+function claimedDigest(claim: string | undefined, provider: string): { workloadDigest?: string } {
+  if (claim === undefined) return {};
+  if (!isDigest(claim)) throw VerifyError.malformed(`${provider}: workload_digest is not 64 lowercase hex characters`);
+  return { workloadDigest: claim };
 }
 
 // Evidence is free-form JSON before an adapter reads it: of a field written twice the last
@@ -77,6 +88,7 @@ const canonicalEvidence = struct<CanonicalEvidence>(
     nitro: maybe(struct<{ document: string }>({ document: required(string) }, fromEvidence)),
     event_log: maybe(anyValue),
     app_compose: maybe(string),
+    workload_digest: maybe(string),
   },
   fromEvidence,
 );
@@ -93,9 +105,10 @@ function readEvidence<T>(read: Reader<T>, evidence: Json, what: string): T {
 
 /**
  * The canonical evidence shape (UNIVERSAL §3.2): exactly one of `tdx`, `snp`, `nitro`, and
- * for a dstack workload `event_log` and `app_compose` beside `tdx`.
+ * for a dstack workload `event_log` and `app_compose` beside `tdx`, and optionally the
+ * `workload_digest` the guest says it runs.
  */
-export function canonical(evidence: Json, allowed: readonly string[], provider: string): { hardware: HardwareEvidence; workload?: DstackWorkload } {
+export function canonical(evidence: Json, allowed: readonly string[], provider: string): { hardware: HardwareEvidence; workload?: DstackWorkload; claimed: { workloadDigest?: string } } {
   const parsed = readEvidence(canonicalEvidence, evidence, `${provider}: the evidence object is not in the canonical shape`);
   const workload: DstackWorkload | undefined =
     parsed.event_log !== undefined || parsed.app_compose !== undefined
@@ -117,7 +130,7 @@ export function canonical(evidence: Json, allowed: readonly string[], provider: 
   } else throw VerifyError.malformed(`${provider}: the evidence object must have exactly one of tdx, snp, nitro`);
   if (!allowed.includes(hardware.kind)) throw VerifyError.unsupported(`${provider} does not attest with ${hardware.kind}; it uses ${allowed.join(", ")}`);
   if (workload && hardware.kind !== "tdx") throw VerifyError.unsupported("event_log and app_compose describe a dstack workload, which needs a TDX quote");
-  return { hardware, ...(workload ? { workload } : {}) };
+  return { hardware, ...(workload ? { workload } : {}), claimed: claimedDigest(parsed.workload_digest, provider) };
 }
 
 // ---------- dstack enclave reports (NEAR AI, Venice) ----------
@@ -215,8 +228,8 @@ function canonicalAdapter(info: ProviderInfo): Adapter {
   return {
     info: () => info,
     bundle(request) {
-      const { hardware, workload } = canonical(request.evidence, info.hardware, info.id);
-      return { hardware, binding: resolveBinding(request.binding, info.bindings, info.id), ...(workload ? { dstack: workload } : {}) };
+      const { hardware, workload, claimed } = canonical(request.evidence, info.hardware, info.id);
+      return { hardware, binding: resolveBinding(request.binding, info.bindings, info.id), ...claimed, ...(workload ? { dstack: workload } : {}) };
     },
   };
 }
@@ -255,8 +268,8 @@ const PHALA_INFO: ProviderInfo = {
   title: "Phala Cloud / dstack",
   status: "preview",
   hardware: ["tdx"],
-  evidence: "{ quote, event_log, app_compose } as the dstack guest agent returns them (GetQuote, Info); event_log and app_compose may instead sit in tcb_info. Other fields are ignored.",
-  bindings: ["raw", "channel/v1", "rule"],
+  evidence: "{ quote, event_log, app_compose } as the dstack guest agent returns them (GetQuote, Info); event_log and app_compose may instead sit in tcb_info. workload_digest goes with the workload/v1 binding. Other fields are ignored.",
+  bindings: ["raw", "channel/v1", "workload/v1", "rule"],
   gaps: [
     "Built from dstack's published formats and checked against recorded NEAR AI dstack evidence; not yet run against Phala Cloud's own endpoints.",
     "Phala's ACI/1 statement and signed per-response receipts are not read.",
@@ -285,6 +298,7 @@ const phalaDstack: Adapter = {
     return {
       hardware: { kind: "tdx", body: quote, certs: [] },
       binding,
+      ...claimedDigest(asString(field(evidence, "workload_digest")), "phala-dstack"),
       dstack: { ...(eventLog !== undefined ? { eventLog } : {}), ...(appCompose !== undefined ? { appCompose } : {}) },
     };
   },
@@ -295,8 +309,8 @@ const gcpCvm = canonicalAdapter({
   title: "Google Cloud Confidential VM",
   status: "preview",
   hardware: ["tdx", "sev-snp"],
-  evidence: "{ tdx: { quote } } with configfs-tsm's outblob, or { snp: { report, cert_table } } with outblob and auxblob",
-  bindings: ["raw", "channel/v1", "rule"],
+  evidence: "{ tdx: { quote } } with configfs-tsm's outblob, or { snp: { report, cert_table } } with outblob and auxblob, and workload_digest for the workload/v1 binding",
+  bindings: ["raw", "channel/v1", "workload/v1", "rule"],
   gaps: [
     "Checked with a genuine AMD Milan report and a genuine TDX quote of the same formats, not with evidence captured on Google Cloud.",
     "Google's signed firmware reference values (the launch endorsement for MRTD / MEASUREMENT) are not read: pin the measurement with an allow rule.",
@@ -311,8 +325,8 @@ const AWS_NITRO_INFO: ProviderInfo = {
   title: "AWS Nitro Enclaves",
   status: "supported",
   hardware: ["nitro"],
-  evidence: '{ document } with the COSE_Sign1 attestation document (base64 needs the "base64:" prefix)',
-  bindings: ["fields", "channel/v1", "rule"],
+  evidence: '{ document } with the COSE_Sign1 attestation document (base64 needs the "base64:" prefix), and workload_digest for the workload/v1 binding',
+  bindings: ["fields", "channel/v1", "workload/v1", "rule"],
   gaps: [
     "PCR values say which enclave image runs only if you built or reviewed that image: pin pcr0, pcr1, pcr2 (and pcr8 for a signed image) with an allow rule.",
     "AWS publishes no revocation list for the enclave certificates; they are short-lived instead (about three hours).",
@@ -321,14 +335,14 @@ const AWS_NITRO_INFO: ProviderInfo = {
   builtin: true,
 };
 
-const nitroEvidence = struct<{ document: string }>({ document: required(string) }, fromEvidence);
+const nitroEvidence = struct<{ document: string; workload_digest?: string }>({ document: required(string), workload_digest: maybe(string) }, fromEvidence);
 
 const awsNitro: Adapter = {
   info: () => AWS_NITRO_INFO,
   bundle(request) {
-    const { document } = readEvidence(nitroEvidence, request.evidence, 'aws-nitro: evidence must be {"document"}');
+    const { document, workload_digest } = readEvidence(nitroEvidence, request.evidence, 'aws-nitro: evidence must be {"document"}');
     const body = binary("document", document, MAX_EVIDENCE);
-    return { hardware: { kind: "nitro", body, certs: [] }, binding: resolveBinding(request.binding, AWS_NITRO_INFO.bindings, "aws-nitro") };
+    return { hardware: { kind: "nitro", body, certs: [] }, binding: resolveBinding(request.binding, AWS_NITRO_INFO.bindings, "aws-nitro"), ...claimedDigest(workload_digest, "aws-nitro") };
   },
 };
 
@@ -337,8 +351,8 @@ const tank = canonicalAdapter({
   title: "Tank Machines",
   status: "preview",
   hardware: ["tdx", "sev-snp"],
-  evidence: "{ tdx: { quote }, event_log?, app_compose? } or { snp: { report, certs | cert_table } }",
-  bindings: ["raw", "channel/v1", "rule"],
+  evidence: "{ tdx: { quote }, event_log?, app_compose? } or { snp: { report, certs | cert_table } }, and workload_digest for the workload/v1 binding",
+  bindings: ["raw", "channel/v1", "workload/v1", "rule"],
   gaps: [
     "Not yet run against a Tank Machine on real hardware.",
     "Only the hardware evidence and the report data are judged here. The Tank client checks the session profile and the release the Machine runs.",
@@ -351,8 +365,8 @@ const sandbox = canonicalAdapter({
   title: "Confidential sandbox (attested TLS)",
   status: "preview",
   hardware: ALL_KINDS,
-  evidence: "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, fetched over the TLS connection that is being bound",
-  bindings: ["channel/v1", "rule"],
+  evidence: "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, fetched over the TLS connection that is being bound, and workload_digest for the workload/v1 binding",
+  bindings: ["channel/v1", "workload/v1", "rule"],
   gaps: [
     "The caller must compute the TLS exporter on its own connection. A browser page cannot (fetch does not expose it); a server runtime can.",
     "TLS 1.3 only: the exporter of earlier versions does not bind the handshake without extended master secret.",
@@ -361,14 +375,30 @@ const sandbox = canonicalAdapter({
   builtin: true,
 });
 
-const CUSTOM_OFFERED = ["raw", "fields", "channel/v1", "rule"];
+/** One binding only: a request that pins no workload fails, and there is no weaker verdict to fall back to. */
+const browserTee = canonicalAdapter({
+  id: "browser-tee",
+  title: "browser-tee (confidential browser)",
+  status: "preview",
+  hardware: ALL_KINDS,
+  evidence: "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, with workload_digest: the imageDigest the guest answered with",
+  bindings: ["workload/v1"],
+  gaps: [
+    "The guest itself writes the workload digest into its report data. It is worth what the pinned boot chain is worth: when the measurements do not cover the root filesystem (dm-verity with its root hash in the measured kernel command line), whoever can change the disk can claim any digest.",
+    "On Google Cloud SEV-SNP the launch measurement covers the firmware only, so there the digest is the guest's own statement.",
+    "Tested with synthetic evidence in the format browser-tee guests produce, not yet with a recorded browser-tee session.",
+  ],
+  builtin: true,
+});
+
+const CUSTOM_OFFERED = ["raw", "fields", "channel/v1", "workload/v1", "rule"];
 
 const CUSTOM_INFO: ProviderInfo = {
   id: "custom",
   title: "Any provider (canonical evidence)",
   status: "supported",
   hardware: ALL_KINDS,
-  evidence: "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, optionally event_log and app_compose with tdx",
+  evidence: "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, optionally event_log and app_compose with tdx, and workload_digest for the workload/v1 binding",
   bindings: CUSTOM_OFFERED,
   gaps: ["Nothing provider-specific is known here: the binding and the measurements to accept are the caller's to state."],
   builtin: true,
@@ -377,10 +407,10 @@ const CUSTOM_INFO: ProviderInfo = {
 const custom: Adapter = {
   info: () => CUSTOM_INFO,
   bundle(request) {
-    const { hardware, workload } = canonical(request.evidence, CUSTOM_INFO.hardware, "custom");
+    const { hardware, workload, claimed } = canonical(request.evidence, CUSTOM_INFO.hardware, "custom");
     // Nitro's own fields are its default; TDX and SEV-SNP default to the exact report data.
     const binding = resolveBinding(request.binding ?? (hardware.kind === "nitro" ? "fields" : "raw"), CUSTOM_OFFERED, "custom");
-    return { hardware, binding, ...(workload ? { dstack: workload } : {}) };
+    return { hardware, binding, ...claimed, ...(workload ? { dstack: workload } : {}) };
   },
 };
 
@@ -400,16 +430,16 @@ function described(descriptor: ProviderDescriptor): Adapter {
     bundle(request) {
       const id = descriptor.id;
       if (request.binding !== undefined) throw VerifyError.unsupported(`${id} has one binding, fixed when it was registered; remove \`binding\``);
-      const { hardware, workload } = canonical(request.evidence, descriptor.hardware, id);
+      const { hardware, workload, claimed } = canonical(request.evidence, descriptor.hardware, id);
       const binding = resolveBinding(descriptor.binding, CUSTOM_OFFERED, id);
       const dstack = descriptor.dstack ? (workload ?? {}) : workload;
-      return { hardware, binding, ...(dstack ? { dstack } : {}) };
+      return { hardware, binding, ...claimed, ...(dstack ? { dstack } : {}) };
     },
   };
 }
 
 /** The built-in adapters, in the order `providers` lists them. */
-export const BUILTIN: readonly Adapter[] = [near, venice, phalaDstack, gcpCvm, awsNitro, tank, sandbox, custom];
+export const BUILTIN: readonly Adapter[] = [near, venice, phalaDstack, gcpCvm, awsNitro, tank, sandbox, browserTee, custom];
 
 const validId = (id: string): boolean => /^[a-z0-9-]{2,40}$/.test(id) && !id.startsWith("-");
 

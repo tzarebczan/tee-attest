@@ -103,6 +103,7 @@ pub fn bundle(provider: &str, request: &Request, roles: &[&str]) -> Result<Bundl
         binding: Binding::DstackSigner(DstackSigner { address, public_key, gateway, echoed_nonce, claimed_tls_fingerprint }),
         dstack: Some(DstackWorkload { event_log, app_compose, claimed_compose_hash }),
         gpu: (!gateway && (request.policy.require_gpu || gpu_present)).then_some(gpu_present),
+        workload_digest: None,
     })
 }
 

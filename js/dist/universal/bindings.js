@@ -9,6 +9,7 @@ import { keccak_256 } from "@noble/hashes/sha3.js";
 import { concatBytes, equalBytes, hexBounded, hexDecode, hexEncode, shortHex, utf8Bytes } from "./encoding.js";
 import { CHANNEL_V1_DOMAIN } from "./exporter.js";
 import { VerifyError } from "./model.js";
+import { isDigest } from "./workload.js";
 const EXPECTED_BOUNDS = {
     nonce: [16, 512],
     report_data: [1, 64],
@@ -16,9 +17,12 @@ const EXPECTED_BOUNDS = {
     public_key: [1, 1024],
     tls_exporter: [32, 32],
     tls_spki_sha256: [32, 32],
+    workload_digest: [32, 32],
 };
 export function parseExpected(expect) {
     const out = {};
+    if (expect.workload_digest !== undefined && !isDigest(expect.workload_digest))
+        throw VerifyError.unsupported("expect.workload_digest must be 64 lowercase hex characters");
     for (const name of Object.keys(EXPECTED_BOUNDS)) {
         const value = expect[name];
         if (value !== undefined)
@@ -31,8 +35,17 @@ export const channelV1 = () => ({
     hash: "sha512",
     parts: [{ utf8: CHANNEL_V1_DOMAIN }, { hex: "00" }, { expect: "tls_exporter" }, { expect: "nonce" }],
 });
+export const WORKLOAD_V1_DOMAIN = "browser-tee/workload/v1";
+/**
+ * `workload/v1`: `SHA-512("browser-tee/workload/v1" ‖ 0x00 ‖ tls_exporter ‖ nonce ‖ public_key ‖
+ * workload_digest)`, as browser-tee guests compute it. The key is 32 bytes (X25519 or Ed25519).
+ */
+export const workloadV1 = () => ({
+    hash: "sha512",
+    parts: [{ utf8: WORKLOAD_V1_DOMAIN }, { hex: "00" }, { expect: "tls_exporter" }, { expect: "nonce" }, { expect: "public_key", bytes: 32 }, { expect: "workload_digest" }],
+});
 const HASHES = ["sha256", "sha384", "sha512", "none"];
-const RULE_VALUES = ["nonce", "tls_exporter", "public_key"];
+const RULE_VALUES = ["nonce", "tls_exporter", "public_key", "workload_digest"];
 const samePart = (a, b) => ("utf8" in a && "utf8" in b && a.utf8 === b.utf8) || ("hex" in a && "hex" in b && a.hex === b.hex) || ("expect" in a && "expect" in b && a.expect === b.expect && a.bytes === b.bytes);
 const sameRule = (a, b) => a.hash === b.hash && a.parts.length === b.parts.length && a.parts.every((part, i) => samePart(part, b.parts[i]));
 /** Refuse a rule that binds nothing, or that this engine cannot compute. */
@@ -53,16 +66,20 @@ export function validateRule(rule) {
                 throw VerifyError.unsupported("a binding rule part is too long or not hex");
         }
         else if (RULE_VALUES.includes(part.expect)) {
-            bound += 1;
+            // A workload digest says what runs, not who asked: it does not count as bound.
+            if (part.expect !== "workload_digest")
+                bound += 1;
             if (part.bytes !== undefined) {
                 if (part.bytes === 0 || part.bytes > 1024)
                     throw VerifyError.unsupported("a binding rule part's bytes must be 1 to 1024");
+                if (part.expect === "workload_digest" && part.bytes !== 32)
+                    throw VerifyError.unsupported("a workload digest is 32 bytes");
             }
-            else if (part.expect !== "tls_exporter")
-                openLengths += 1; // The exporter is always 32 bytes (§6).
+            else if (part.expect !== "tls_exporter" && part.expect !== "workload_digest")
+                openLengths += 1; // Those two are always 32 bytes (§6, §8.3).
         }
         else
-            throw VerifyError.unsupported(`a binding rule can use nonce, tls_exporter or public_key, not ${JSON.stringify(part.expect)}`);
+            throw VerifyError.unsupported(`a binding rule can use nonce, tls_exporter, public_key or workload_digest, not ${JSON.stringify(part.expect)}`);
     }
     if (bound === 0)
         throw VerifyError.unsupported("a binding rule must use at least one expected value, or it binds nothing");
@@ -71,7 +88,7 @@ export function validateRule(rule) {
         throw VerifyError.unsupported('a binding rule may leave the length of only one nonce or public_key part open: give "bytes" on the others, or two different pairs of values hash to the same report data');
     }
 }
-const ruleValue = (expected, name) => (name === "nonce" ? expected.nonce : name === "tls_exporter" ? expected.tls_exporter : expected.public_key);
+const ruleValue = (expected, name) => expected[name];
 /** Resolve a request's choice against what an adapter offers. `offered[0]` is the default. */
 export function resolveBinding(spec, offered, provider) {
     if (spec !== undefined && typeof spec !== "string") {
@@ -89,11 +106,13 @@ export function resolveBinding(spec, offered, provider) {
         return { kind: "fields" };
     if (name === "channel/v1")
         return { kind: "hashed", rule: channelV1() };
+    if (name === "workload/v1")
+        return { kind: "hashed", rule: workloadV1() };
     throw VerifyError.unsupported(`unknown binding ${JSON.stringify(name)}`);
 }
 export function bindingName(binding) {
     if (binding.kind === "hashed")
-        return sameRule(binding.rule, channelV1()) ? "channel/v1" : "rule";
+        return sameRule(binding.rule, channelV1()) ? "channel/v1" : sameRule(binding.rule, workloadV1()) ? "workload/v1" : "rule";
     return binding.kind;
 }
 /**
@@ -112,6 +131,8 @@ function reads(binding) {
             return binding.signer.gateway ? ["nonce", "tls_spki_sha256"] : ["nonce"];
     }
 }
+/** Whether the evidence commits to a workload digest under this rule: adds the `workload` check. */
+export const commitsToWorkload = (binding) => reads(binding).includes("workload_digest");
 export function validateHardware(binding, hardware) {
     const nitro = hardware === "nitro";
     if (binding.kind === "raw" && nitro)
@@ -193,7 +214,8 @@ function hashed(rule, expected, target, pad) {
         else {
             const name = part.expect === "nonce" ? "nonce" : part.expect === "tls_exporter" ? "channel-binding" : "key-binding";
             const value = ruleValue(expected, part.expect);
-            if (!names.includes(name))
+            // `workload_digest` is judged by the engine's own check, which knows what was pinned.
+            if (part.expect !== "workload_digest" && !names.includes(name))
                 names.push(name);
             if (!value)
                 missing.push(part.expect);

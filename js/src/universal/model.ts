@@ -31,7 +31,7 @@ export class VerifyError extends Error {
 
 export const CHECK_NAMES: readonly CheckName[] = [
   "quote", "tcb", "no-debug", "guest-policy", "nonce", "report-data", "channel-binding", "signer-binding", "key-binding",
-  "tls-observed", "freshness", "rtmr3", "compose", "gpu", "measurements",
+  "tls-observed", "workload", "freshness", "rtmr3", "compose", "gpu", "measurements",
 ];
 
 /** The only checks a policy may mark optional (SPEC §5). The others are the trust anchors. */
@@ -47,6 +47,7 @@ export interface Expect {
   public_key?: string;
   tls_exporter?: string;
   tls_spki_sha256?: string;
+  workload_digest?: string;
 }
 
 export type Part = { utf8: string } | { hex: string } | { expect: string; bytes?: number };
@@ -80,6 +81,19 @@ export interface TdxPolicy {
 
 export type MeasurementPolicy = "any" | { allow: Map<string, string>[] };
 
+export interface WorkloadLayer {
+  name: string;
+  sha256: string;
+  bytes?: bigint;
+}
+
+export interface WorkloadManifest {
+  schema: string;
+  baseDigest: string;
+  layers: WorkloadLayer[];
+  profileDigest?: string;
+}
+
 export interface Policy {
   allowed_tcb_statuses: string[];
   optional_checks: CheckName[];
@@ -88,6 +102,7 @@ export interface Policy {
   max_age_seconds?: bigint;
   snp: SnpPolicy;
   tdx: TdxPolicy;
+  workload_manifest?: WorkloadManifest;
 }
 
 export interface Collateral {
@@ -277,6 +292,7 @@ const expect = struct<Expect>({
   public_key: present(string),
   tls_exporter: present(string),
   tls_spki_sha256: present(string),
+  workload_digest: present(string),
 });
 
 const snpTcb = struct<SnpTcb>({
@@ -315,6 +331,17 @@ const measurementPolicy: Reader<MeasurementPolicy> = (value) => {
 const defaultSnpPolicy = (): SnpPolicy => ({ allow_migration_agent: false, require_single_socket: false, min_guest_svn: 0 });
 const defaultPolicy = (): Policy => ({ allowed_tcb_statuses: ["UpToDate"], optional_checks: [], require_gpu: true, snp: defaultSnpPolicy(), tdx: {} });
 
+const workloadLayer = struct<WorkloadLayer>({ name: required(string), sha256: required(string), bytes: present(u64) });
+
+export const workloadManifest = struct<WorkloadManifest>({
+  schema: required(string),
+  baseDigest: required(string),
+  layers: required(list(workloadLayer)),
+  profileDigest: present(string),
+});
+
+export const workloadDigestCall = struct<{ manifest: WorkloadManifest }>({ manifest: required(workloadManifest) });
+
 const policy = struct<Policy>({
   allowed_tcb_statuses: withDefault(list(string), () => ["UpToDate"]),
   optional_checks: withDefault(list(checkName), () => []),
@@ -323,6 +350,7 @@ const policy = struct<Policy>({
   max_age_seconds: present(u64),
   snp: withDefault(snpPolicy, defaultSnpPolicy),
   tdx: withDefault(tdxPolicy, () => ({})),
+  workload_manifest: present(workloadManifest),
 });
 
 const collateral = struct<Collateral>({
@@ -411,6 +439,26 @@ const DEPENDENT_MEASUREMENTS: readonly { names: string[]; all: string[]; any: st
     why: "it is set by the host or by whoever signed the ID block, so it identifies a workload only beside the launch measurement or the signing key: add measurement, id_key_digest or author_key_digest to the same rule",
   },
 ];
+
+/** What a rule must pin before a workload digest means anything, per hardware: `all` of the names, or `any` one. */
+const GUEST_PINS: readonly { all: string[]; any: string[] }[] = [
+  { all: ["mr_td", "rtmr0", "rtmr1", "rtmr2"], any: [] },
+  { all: [], any: ["measurement", "id_key_digest", "author_key_digest"] },
+  { all: [], any: ["pcr0", "pcr8"] },
+];
+
+/**
+ * Refuse a measurement policy under which a workload digest would be the guest's word only: the
+ * guest writes the digest itself. With no policy at all the `measurements` check fails.
+ */
+export function requirePinnedGuest({ measurements }: Policy): void {
+  if (measurements === undefined) return;
+  const pins = (rule: Map<string, string>): boolean => GUEST_PINS.some(({ all, any }) => all.every((name) => rule.has(name)) && (any.length === 0 || any.some((name) => rule.has(name))));
+  if (measurements !== "any" && measurements.allow.every(pins)) return;
+  throw VerifyError.unsupported(
+    "a workload digest is written by the guest, so it identifies a workload only in a guest that is pinned: every measurements.allow rule must name mr_td, rtmr0, rtmr1 and rtmr2 (TDX), measurement, id_key_digest or author_key_digest (SEV-SNP), or pcr0 or pcr8 (Nitro)",
+  );
+}
 
 /** Refuse a policy that would let a trust anchor fail, or that cannot mean anything. */
 export function validatePolicy(p: Policy): void {

@@ -187,6 +187,15 @@ export class Engine {
     return answer.value;
   }
 
+  /** The digest of a `workload/v1` manifest: what a guest binds into its evidence and a caller pins. */
+  computeWorkloadDigest(manifest) {
+    const lossy = lossyAt(manifest, "manifest");
+    if (lossy !== undefined) throw new EngineError(`${lossy} is undefined or not a finite number`);
+    const answer = this.call("workload_digest", { manifest });
+    if (answer.error) throw new EngineError(answer.error.message);
+    return answer.value;
+  }
+
   /** The engine's name and version, the hardware it verifies and the roots it pins. */
   version() {
     return this.call("version", {});

@@ -35,6 +35,10 @@ Nitro) from any provider; it does not seal prompts or check reply signatures.
   this exchange, and the verdict says so by failing a binding check.
 - Always give `policy.measurements`. Left out, the `measurements` check fails. `"any"` proves
   genuine, non-debug hardware and nothing about which software runs.
+- To check which workload runs (`browser-tee`, or any provider with the `workload/v1` binding),
+  pin `expect.workload_digest`, `policy.workload_manifest` or both, from a source you trust and
+  never from the endpoint (UNIVERSAL §8.3). The guest writes the digest itself, so the guest's own
+  measurements must be pinned too; `"any"` is refused.
 - `verifier_unavailable` is not a rejection: `error.needs` lists vendor collateral to fetch.
   The router and the MCP server fetch it for you; the engine alone never does.
 - `trust_anchors: "custom"` means a host replaced a vendor root (tests, private

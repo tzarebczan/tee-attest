@@ -54,10 +54,11 @@
        "hardware": [
         "tdx"
        ],
-       "evidence": "{ quote, event_log, app_compose } as the dstack guest agent returns them (GetQuote, Info); event_log and app_compose may instead sit in tcb_info. Other fields are ignored.",
+       "evidence": "{ quote, event_log, app_compose } as the dstack guest agent returns them (GetQuote, Info); event_log and app_compose may instead sit in tcb_info. workload_digest goes with the workload/v1 binding. Other fields are ignored.",
        "bindings": [
         "raw",
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
@@ -75,10 +76,11 @@
         "tdx",
         "sev-snp"
        ],
-       "evidence": "{ tdx: { quote } } with configfs-tsm's outblob, or { snp: { report, cert_table } } with outblob and auxblob",
+       "evidence": "{ tdx: { quote } } with configfs-tsm's outblob, or { snp: { report, cert_table } } with outblob and auxblob, and workload_digest for the workload/v1 binding",
        "bindings": [
         "raw",
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
@@ -96,10 +98,11 @@
        "hardware": [
         "nitro"
        ],
-       "evidence": "{ document } with the COSE_Sign1 attestation document (base64 needs the \"base64:\" prefix)",
+       "evidence": "{ document } with the COSE_Sign1 attestation document (base64 needs the \"base64:\" prefix), and workload_digest for the workload/v1 binding",
        "bindings": [
         "fields",
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
@@ -117,10 +120,11 @@
         "tdx",
         "sev-snp"
        ],
-       "evidence": "{ tdx: { quote }, event_log?, app_compose? } or { snp: { report, certs | cert_table } }",
+       "evidence": "{ tdx: { quote }, event_log?, app_compose? } or { snp: { report, certs | cert_table } }, and workload_digest for the workload/v1 binding",
        "bindings": [
         "raw",
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
@@ -138,15 +142,36 @@
         "sev-snp",
         "nitro"
        ],
-       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, fetched over the TLS connection that is being bound",
+       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, fetched over the TLS connection that is being bound, and workload_digest for the workload/v1 binding",
        "bindings": [
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
         "The caller must compute the TLS exporter on its own connection. A browser page cannot (fetch does not expose it); a server runtime can.",
         "TLS 1.3 only: the exporter of earlier versions does not bind the handshake without extended master secret.",
         "Tested end to end with synthetic hardware evidence over real TLS 1.3 connections, not yet with a sandbox on real hardware."
+       ],
+       "builtin": true
+      },
+      {
+       "id": "browser-tee",
+       "title": "browser-tee (confidential browser)",
+       "status": "preview",
+       "hardware": [
+        "tdx",
+        "sev-snp",
+        "nitro"
+       ],
+       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, with workload_digest: the imageDigest the guest answered with",
+       "bindings": [
+        "workload/v1"
+       ],
+       "gaps": [
+        "The guest itself writes the workload digest into its report data. It is worth what the pinned boot chain is worth: when the measurements do not cover the root filesystem (dm-verity with its root hash in the measured kernel command line), whoever can change the disk can claim any digest.",
+        "On Google Cloud SEV-SNP the launch measurement covers the firmware only, so there the digest is the guest's own statement.",
+        "Tested with synthetic evidence in the format browser-tee guests produce, not yet with a recorded browser-tee session."
        ],
        "builtin": true
       },
@@ -159,11 +184,12 @@
         "sev-snp",
         "nitro"
        ],
-       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, optionally event_log and app_compose with tdx",
+       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, optionally event_log and app_compose with tdx, and workload_digest for the workload/v1 binding",
        "bindings": [
         "raw",
         "fields",
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
@@ -7480,10 +7506,11 @@
        "hardware": [
         "tdx"
        ],
-       "evidence": "{ quote, event_log, app_compose } as the dstack guest agent returns them (GetQuote, Info); event_log and app_compose may instead sit in tcb_info. Other fields are ignored.",
+       "evidence": "{ quote, event_log, app_compose } as the dstack guest agent returns them (GetQuote, Info); event_log and app_compose may instead sit in tcb_info. workload_digest goes with the workload/v1 binding. Other fields are ignored.",
        "bindings": [
         "raw",
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
@@ -7501,10 +7528,11 @@
         "tdx",
         "sev-snp"
        ],
-       "evidence": "{ tdx: { quote } } with configfs-tsm's outblob, or { snp: { report, cert_table } } with outblob and auxblob",
+       "evidence": "{ tdx: { quote } } with configfs-tsm's outblob, or { snp: { report, cert_table } } with outblob and auxblob, and workload_digest for the workload/v1 binding",
        "bindings": [
         "raw",
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
@@ -7522,10 +7550,11 @@
        "hardware": [
         "nitro"
        ],
-       "evidence": "{ document } with the COSE_Sign1 attestation document (base64 needs the \"base64:\" prefix)",
+       "evidence": "{ document } with the COSE_Sign1 attestation document (base64 needs the \"base64:\" prefix), and workload_digest for the workload/v1 binding",
        "bindings": [
         "fields",
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
@@ -7543,10 +7572,11 @@
         "tdx",
         "sev-snp"
        ],
-       "evidence": "{ tdx: { quote }, event_log?, app_compose? } or { snp: { report, certs | cert_table } }",
+       "evidence": "{ tdx: { quote }, event_log?, app_compose? } or { snp: { report, certs | cert_table } }, and workload_digest for the workload/v1 binding",
        "bindings": [
         "raw",
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
@@ -7564,15 +7594,36 @@
         "sev-snp",
         "nitro"
        ],
-       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, fetched over the TLS connection that is being bound",
+       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, fetched over the TLS connection that is being bound, and workload_digest for the workload/v1 binding",
        "bindings": [
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
         "The caller must compute the TLS exporter on its own connection. A browser page cannot (fetch does not expose it); a server runtime can.",
         "TLS 1.3 only: the exporter of earlier versions does not bind the handshake without extended master secret.",
         "Tested end to end with synthetic hardware evidence over real TLS 1.3 connections, not yet with a sandbox on real hardware."
+       ],
+       "builtin": true
+      },
+      {
+       "id": "browser-tee",
+       "title": "browser-tee (confidential browser)",
+       "status": "preview",
+       "hardware": [
+        "tdx",
+        "sev-snp",
+        "nitro"
+       ],
+       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, with workload_digest: the imageDigest the guest answered with",
+       "bindings": [
+        "workload/v1"
+       ],
+       "gaps": [
+        "The guest itself writes the workload digest into its report data. It is worth what the pinned boot chain is worth: when the measurements do not cover the root filesystem (dm-verity with its root hash in the measured kernel command line), whoever can change the disk can claim any digest.",
+        "On Google Cloud SEV-SNP the launch measurement covers the firmware only, so there the digest is the guest's own statement.",
+        "Tested with synthetic evidence in the format browser-tee guests produce, not yet with a recorded browser-tee session."
        ],
        "builtin": true
       },
@@ -7585,11 +7636,12 @@
         "sev-snp",
         "nitro"
        ],
-       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, optionally event_log and app_compose with tdx",
+       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, optionally event_log and app_compose with tdx, and workload_digest for the workload/v1 binding",
        "bindings": [
         "raw",
         "fields",
         "channel/v1",
+        "workload/v1",
         "rule"
        ],
        "gaps": [
@@ -7604,7 +7656,7 @@
        "hardware": [
         "sev-snp"
        ],
-       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, optionally event_log and app_compose with tdx",
+       "evidence": "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, optionally event_log and app_compose with tdx, and workload_digest for the workload/v1 binding",
        "bindings": [
         "rule"
        ],

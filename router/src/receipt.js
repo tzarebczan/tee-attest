@@ -96,6 +96,8 @@ export async function receiptPayload({ verdict, request, verifiedAt, issuer, iss
     result: verdict.result,
     checks: (verdict.checks ?? []).map((check) => [check.name, outcome(check)]),
     measurements: verdict.measurements ?? {},
+    // Only what the engine verified: a digest the request or the evidence merely names is not here.
+    workload_digest: verdict.ok === true ? (verdict.workload_digest ?? null) : null,
     expect: isObject(request) && isObject(request.expect) ? request.expect : {},
     evidence_sha256: await sha256Hex(utf8(canonicalJson(evidence ?? null))),
     request_sha256: await sha256Hex(utf8(canonicalJson(request ?? null))),

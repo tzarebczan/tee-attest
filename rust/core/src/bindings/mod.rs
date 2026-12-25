@@ -26,6 +26,7 @@ pub struct Expected {
     pub public_key: Option<Vec<u8>>,
     pub tls_exporter: Option<Vec<u8>>,
     pub tls_spki_sha256: Option<Vec<u8>>,
+    pub workload_digest: Option<Vec<u8>>,
 }
 
 impl Expected {
@@ -33,6 +34,9 @@ impl Expected {
         let field = |name: &str, value: &Option<String>, min: usize, max: usize| -> Result<Option<Vec<u8>>, VerifyError> {
             value.as_deref().map(|v| crate::encoding::hex_bounded(&format!("expect.{name}"), v, min, max)).transpose()
         };
+        if expect.workload_digest.as_deref().is_some_and(|digest| !crate::workload::is_digest(digest)) {
+            return Err(VerifyError::unsupported("expect.workload_digest must be 64 lowercase hex characters"));
+        }
         Ok(Self {
             nonce: field("nonce", &expect.nonce, 16, 512)?,
             report_data: field("report_data", &expect.report_data, 1, 64)?,
@@ -40,6 +44,7 @@ impl Expected {
             public_key: field("public_key", &expect.public_key, 1, 1024)?,
             tls_exporter: field("tls_exporter", &expect.tls_exporter, 32, 32)?,
             tls_spki_sha256: field("tls_spki_sha256", &expect.tls_spki_sha256, 32, 32)?,
+            workload_digest: field("workload_digest", &expect.workload_digest, 32, 32)?,
         })
     }
 
@@ -51,6 +56,7 @@ impl Expected {
             ("public_key", self.public_key.is_some()),
             ("tls_exporter", self.tls_exporter.is_some()),
             ("tls_spki_sha256", self.tls_spki_sha256.is_some()),
+            ("workload_digest", self.workload_digest.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, set)| set.then_some(name))
@@ -96,8 +102,27 @@ pub fn channel_v1() -> HashRule {
     }
 }
 
+pub const WORKLOAD_V1_DOMAIN: &str = "browser-tee/workload/v1";
+
+/// `workload/v1`: `SHA-512("browser-tee/workload/v1" ‖ 0x00 ‖ tls_exporter ‖ nonce ‖ public_key ‖
+/// workload_digest)`, as browser-tee guests compute it. The key is 32 bytes (X25519 or Ed25519).
+pub fn workload_v1() -> HashRule {
+    let expect = |name: &str, bytes: Option<usize>| Part::Expect { expect: name.into(), bytes };
+    HashRule {
+        hash: "sha512".into(),
+        parts: vec![
+            Part::Utf8 { utf8: WORKLOAD_V1_DOMAIN.into() },
+            Part::Hex { hex: "00".into() },
+            expect("tls_exporter", None),
+            expect("nonce", None),
+            expect("public_key", Some(32)),
+            expect("workload_digest", None),
+        ],
+    }
+}
+
 const HASHES: [&str; 4] = ["sha256", "sha384", "sha512", "none"];
-const RULE_VALUES: [&str; 3] = ["nonce", "tls_exporter", "public_key"];
+const RULE_VALUES: [&str; 4] = ["nonce", "tls_exporter", "public_key", "workload_digest"];
 
 /// Refuse a rule that binds nothing, or that this engine cannot compute.
 pub fn validate_rule(rule: &HashRule) -> Result<(), VerifyError> {
@@ -114,18 +139,24 @@ pub fn validate_rule(rule: &HashRule) -> Result<(), VerifyError> {
             Part::Utf8 { utf8 } if utf8.len() <= 128 => {}
             Part::Hex { hex } if hex.len() <= 256 && hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {}
             Part::Expect { expect, bytes } if RULE_VALUES.contains(&expect.as_str()) => {
-                bound += 1;
+                // A workload digest says what runs, not who asked: it does not count as bound.
+                if expect != "workload_digest" {
+                    bound += 1;
+                }
                 match bytes {
                     Some(n) if *n == 0 || *n > 1024 => {
                         return Err(VerifyError::unsupported("a binding rule part's bytes must be 1 to 1024"));
                     }
-                    // The exporter is always 32 bytes (§6).
-                    None if expect != "tls_exporter" => open_lengths += 1,
+                    Some(n) if expect == "workload_digest" && *n != 32 => {
+                        return Err(VerifyError::unsupported("a workload digest is 32 bytes"));
+                    }
+                    // The exporter (§6) and the workload digest (§8.3) are always 32 bytes.
+                    None if expect != "tls_exporter" && expect != "workload_digest" => open_lengths += 1,
                     _ => {}
                 }
             }
             Part::Expect { expect, .. } => {
-                return Err(VerifyError::unsupported(format!("a binding rule can use nonce, tls_exporter or public_key, not {expect:?}")));
+                return Err(VerifyError::unsupported(format!("a binding rule can use nonce, tls_exporter, public_key or workload_digest, not {expect:?}")));
             }
             _ => return Err(VerifyError::unsupported("a binding rule part is too long or not hex")),
         }
@@ -146,6 +177,7 @@ fn rule_value<'a>(expected: &'a Expected, name: &str) -> &'a Option<Vec<u8>> {
     match name {
         "nonce" => &expected.nonce,
         "tls_exporter" => &expected.tls_exporter,
+        "workload_digest" => &expected.workload_digest,
         _ => &expected.public_key,
     }
 }
@@ -171,6 +203,7 @@ impl Binding {
             "raw" => Ok(Binding::Raw),
             "fields" => Ok(Binding::Fields),
             "channel/v1" => Ok(Binding::Hashed(channel_v1())),
+            "workload/v1" => Ok(Binding::Hashed(workload_v1())),
             _ => Err(VerifyError::unsupported(format!("unknown binding {name:?}"))),
         }
     }
@@ -180,6 +213,7 @@ impl Binding {
             Binding::Raw => "raw",
             Binding::Fields => "fields",
             Binding::Hashed(rule) if *rule == channel_v1() => "channel/v1",
+            Binding::Hashed(rule) if *rule == workload_v1() => "workload/v1",
             Binding::Hashed(_) => "rule",
             Binding::DstackSigner(_) => "dstack-signer",
         }
@@ -202,6 +236,11 @@ impl Binding {
             Binding::DstackSigner(signer) if signer.gateway => vec!["nonce", "tls_spki_sha256"],
             Binding::DstackSigner(_) => vec!["nonce"],
         }
+    }
+
+    /// Whether the evidence commits to a workload digest under this rule: adds the `workload` check.
+    pub fn commits_to_workload(&self) -> bool {
+        self.reads().contains(&"workload_digest")
     }
 
     pub(crate) fn validate_hardware(&self, hardware: &str) -> Result<(), VerifyError> {
@@ -307,11 +346,15 @@ fn hashed(rule: &HashRule, expected: &Expected, target: &[u8], pad: bool) -> Vec
             Part::Hex { hex } => input.extend(hex::decode(hex).unwrap_or_default()),
             Part::Expect { expect, bytes } => {
                 let name = match expect.as_str() {
-                    "nonce" => CheckName::Nonce,
-                    "tls_exporter" => CheckName::ChannelBinding,
-                    _ => CheckName::KeyBinding,
+                    "nonce" => Some(CheckName::Nonce),
+                    "tls_exporter" => Some(CheckName::ChannelBinding),
+                    // Judged by the engine's own `workload` check, which knows what was pinned.
+                    "workload_digest" => None,
+                    _ => Some(CheckName::KeyBinding),
                 };
-                if !names.contains(&name) {
+                if let Some(name) = name
+                    && !names.contains(&name)
+                {
                     names.push(name);
                 }
                 match rule_value(expected, expect) {

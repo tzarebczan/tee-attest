@@ -25,16 +25,17 @@ In an MCP client's configuration:
 |---|---|---|
 | `list_providers` | nothing | the provider registry: hardware, evidence shape, bindings, and what is known not to be covered. Verifies nothing |
 | `verify_enclave` | `{ request }` | the universal request (spec §2.1): `{ provider, evidence, expect, policy, binding?, collateral? }`. Collateral the request lacks is fetched |
+| `verify_attestation` | `{ provider, evidence, expect, policy, expected_workload_digest?, workload_manifest?, binding?, collateral? }` | the same check with its fields at the top level and the workload that must run (spec §8.3): for `browser-tee`, and any provider whose guest binds a workload digest |
 | `verify_quote` | `{ hardware, quote \| report (+ certs) \| document, expect, policy, binding? }` | one raw piece of hardware evidence, through the `custom` provider. `expect` and `policy` are required |
 | `verify_provider` | `{ provider: "near" \| "venice", model }` | a live check: the server makes a nonce, fetches the provider's evidence and verifies it with the `Attestor` of [`@tzarebczan/tee-attest`](../js/README.md) |
 
-All four are read-only (`readOnlyHint`). The three that verify can reach the network
+All five are read-only (`readOnlyHint`). The four that verify can reach the network
 (`openWorldHint`): Intel's and AMD's certificate services, and for `verify_provider` the
 provider and NVIDIA's attestation service.
 
 ### What a result says
 
-`verify_enclave` and `verify_quote` answer with structured content and one text block:
+`verify_enclave`, `verify_attestation` and `verify_quote` answer with structured content and one text block:
 
 ```jsonc
 {

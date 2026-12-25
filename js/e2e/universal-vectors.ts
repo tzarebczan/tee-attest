@@ -54,10 +54,11 @@ function engine(op: string, input: unknown): Record<string, any> {
 
 type Outcome = "pass" | "fail" | "optional";
 type Expectation = {
-  result: "ok" | "attestation_rejected" | "measurements_changed" | "evidence_malformed" | "unsupported_request" | "verifier_unavailable";
+  result: "ok" | "attestation_rejected" | "measurements_changed" | "workload_digest_missing" | "workload_digest_mismatch" | "evidence_malformed" | "unsupported_request" | "verifier_unavailable";
   hardware?: string;
   binding?: string;
   trust_anchors?: "production" | "custom";
+  workload_digest?: string;
   /** Every check of the verdict, in order. */
   checks?: [string, Outcome][];
   /** Facts that must be exactly these. */
@@ -87,7 +88,7 @@ function check(vector: Vector) {
     differ("result", answer.result, expect.result);
     differ("ok", answer.ok, expect.result === "ok");
     if (expect.checks) differ("checks", answer.checks.map((c: any) => [c.name, c.ok ? "pass" : c.optional ? "optional" : "fail"]), expect.checks);
-    for (const key of ["hardware", "binding", "trust_anchors"] as const) if (expect[key] !== undefined) differ(key, answer[key], expect[key]);
+    for (const key of ["hardware", "binding", "trust_anchors", "workload_digest"] as const) if (expect[key] !== undefined) differ(key, answer[key], expect[key]);
     for (const [key, value] of Object.entries(expect.facts ?? {})) differ(`facts.${key}`, answer.facts?.[key], value);
     for (const [key, value] of Object.entries(expect.measurements ?? {})) differ(`measurements.${key}`, answer.measurements?.[key], value);
     if (expect.needs) differ("needs", answer.error?.needs, expect.needs);
@@ -95,6 +96,7 @@ function check(vector: Vector) {
       differ("error.code", answer.error?.code, expect.result);
       differ("checks of an error", answer.checks, []);
     } else differ("error", answer.error, undefined);
+    if (expect.result !== "ok") differ("workload_digest of a verdict that is not ok", answer.workload_digest, undefined);
   } else if (op === "inspect") {
     if (expect.result === "ok") {
       differ("verified", answer.verified, false);
@@ -1713,7 +1715,7 @@ const nearCase = (role: string) => liveNear.cases.find((c: any) => c.role === ro
     expect: { result: "ok", value: engine("providers", {}) },
   });
   const listed = engine("providers", {}).providers.map((p: any) => p.id);
-  if (JSON.stringify(listed) !== JSON.stringify(["near", "venice", "phala-dstack", "gcp-cvm", "aws-nitro", "tank", "sandbox", "custom"])) throw new Error(`unexpected provider list ${listed}`);
+  if (JSON.stringify(listed) !== JSON.stringify(["near", "venice", "phala-dstack", "gcp-cvm", "aws-nitro", "tank", "sandbox", "browser-tee", "custom"])) throw new Error(`unexpected provider list ${listed}`);
 
   vector({
     name: "near-gateway",
@@ -2063,6 +2065,193 @@ const nearCase = (role: string) => liveNear.cases.find((c: any) => c.role === ro
     host: snpHost,
     expect: { result: "unsupported_request" },
   });
+}
+
+// =====================================================================================
+// Content-addressed workloads
+// =====================================================================================
+{
+  const vector = suite(
+    "workload.json",
+    "The workload/v1 manifest, its digest and the workload/v1 binding (UNIVERSAL §8.3), for browser-tee and every other provider that takes canonical evidence. Synthetic evidence in the real formats, under roots the vector's host pins; one vector shows the same evidence under the production pins.",
+  );
+  const digestOf = (canonical: string) => hex(sha256(ascii(canonical)));
+  const [base, runtime, app, profile] = ["01", "02", "03", "04"].map((b) => b.repeat(32)) as [string, string, string, string];
+  const manifest = { schema: "workload/v1", baseDigest: base, layers: [{ name: "browser-runtime", sha256: runtime, bytes: 1048576 }, { name: "browser-tee/app", sha256: app, bytes: 0 }] };
+  // The canonical text is written out here, so the digest does not come from an engine.
+  const digest = digestOf(`{"baseDigest":"${base}","layers":[{"bytes":1048576,"name":"browser-runtime","sha256":"${runtime}"},{"bytes":0,"name":"browser-tee/app","sha256":"${app}"}],"schema":"workload/v1"}`);
+  const withLayer = (layer: Record<string, unknown>) => ({ ...manifest, layers: [layer, manifest.layers[1]] });
+  const tampered = withLayer({ ...manifest.layers[0], sha256: "ee".repeat(32) });
+
+  // ----- the digest -----
+  const compute = (name: string, description: string, input: unknown, value?: string) =>
+    vector({ name, description, op: "workload_digest", input: { manifest: input }, expect: value === undefined ? { result: "unsupported_request" } : { result: "ok", value: { value } } });
+  compute("digest-fixed-value", "The digest is SHA-256 over the manifest's RFC 8785 form: sorted keys, no whitespace.", manifest, digest);
+  compute("digest-key-order-does-not-matter", "The same manifest written with its keys in another order.", { layers: manifest.layers.map(({ name, sha256, bytes }) => ({ sha256, bytes, name })), baseDigest: base, schema: "workload/v1" }, digest);
+  compute("digest-with-profile-and-without-sizes", "A profile digest is part of the value; a size left out is not written as 0 or null.", { schema: "workload/v1", baseDigest: base, layers: [{ name: "app", sha256: app }], profileDigest: profile },
+    digestOf(`{"baseDigest":"${base}","layers":[{"name":"app","sha256":"${app}"}],"profileDigest":"${profile}","schema":"workload/v1"}`));
+  compute("digest-layers-in-another-order", "The order of the layers is part of the digest.", { ...manifest, layers: [...manifest.layers].reverse() },
+    digestOf(`{"baseDigest":"${base}","layers":[{"bytes":0,"name":"browser-tee/app","sha256":"${app}"},{"bytes":1048576,"name":"browser-runtime","sha256":"${runtime}"}],"schema":"workload/v1"}`));
+  compute("digest-largest-size", "2^53 - 1, the largest size every JSON reader keeps exact.", { ...manifest, layers: [{ name: "app", sha256: app, bytes: Number.MAX_SAFE_INTEGER }] },
+    digestOf(`{"baseDigest":"${base}","layers":[{"bytes":9007199254740991,"name":"app","sha256":"${app}"}],"schema":"workload/v1"}`));
+  for (const [name, description, bad] of [
+    ["schema", "A schema this engine does not know.", { ...manifest, schema: "workload/v2" }],
+    ["base-uppercase", "Digests are lowercase, so that one workload has one spelling.", { ...manifest, baseDigest: "AB".repeat(32) }],
+    ["base-prefixed", "A digest has no sha256: prefix.", { ...manifest, baseDigest: `sha256:${base}` }],
+    ["base-missing", "Every manifest names its base.", { schema: "workload/v1", layers: manifest.layers }],
+    ["profile-short", "A profile digest that is one character short.", { ...manifest, profileDigest: profile.slice(1) }],
+    ["profile-null", "A field may be left out, not null.", { ...manifest, profileDigest: null }],
+    ["no-layers", "A manifest with no layers.", { ...manifest, layers: [] }],
+    ["too-many-layers", "More than 128 layers.", { ...manifest, layers: Array.from({ length: 129 }, (_, i) => ({ name: `l${i}`, sha256: app })) }],
+    ["layer-digest-malformed", "A layer digest that is not hex.", withLayer({ name: "x", sha256: "zz".repeat(32) })],
+    ["layer-size-negative", "A negative size.", withLayer({ name: "x", sha256: app, bytes: -1 })],
+    ["layer-size-fraction", "A size that is not a whole number.", withLayer({ name: "x", sha256: app, bytes: 1.5 })],
+    ["layer-size-unsafe", "2^53: another reader could round it.", withLayer({ name: "x", sha256: app, bytes: 2 ** 53 })],
+    ["layer-size-text", "A size as text.", withLayer({ name: "x", sha256: app, bytes: "1" })],
+    ["layer-name-empty", "A layer without a name.", withLayer({ name: "", sha256: app })],
+    ["layer-name-quote", "A name JSON would have to escape: ports could write it differently.", withLayer({ name: 'a"b', sha256: app })],
+    ["layer-name-newline", "A name that ends with a line break.", withLayer({ name: "a\n", sha256: app })],
+    ["layer-name-not-ascii", "A name outside ASCII has more than one spelling.", withLayer({ name: "é", sha256: app })],
+    ["layer-name-twice", "Two layers with one name.", withLayer({ name: "browser-tee/app", sha256: runtime })],
+    ["layer-unknown-field", "A misspelt field is not ignored.", withLayer({ name: "x", sha256: app, size: 1 })],
+  ] as const) compute(`digest-refuses-${name}`, description, bad);
+
+  // ----- evidence -----
+  const exporter = filled(32, 0xc1);
+  const nonce = filled(32, 0xc2);
+  const key = filled(32, 0xc3);
+  const workloadV1 = (d: string) => sha512(cat(ascii("browser-tee/workload/v1"), new Uint8Array([0]), exporter, nonce, key, unhex(d)));
+  const bound = workloadV1(digest);
+  const other = digestOf("another workload");
+
+  const a = amdAuthorities("Genoa", validity);
+  const snpHost = { now: NOW, anchors: { amd_ark_spki_sha256: [spkiSha256(a.ark.publicKey)] } };
+  const tcb: Tcb = { bootloader: 9, tee: 0, snp: 23, microcode: 72 };
+  const chip = filled(64, 0x4c);
+  const leaf = vcekCertificate(a.ask, "Genoa", tcb, chip, validity);
+  const snpReport = (reportData: Uint8Array) => snpSign(snpReportBody({ version: 3, reportData, tcb: tcbBytes("Genoa", tcb), chipId: chip, cpuid: [0x19, 0x11, 2] }), leaf.key);
+  const certs = [pem(leaf.der), pem(a.ask.der), pem(a.ark.der)];
+  const snp = (report: Uint8Array, claimed: string | undefined = digest) => ({ snp: { report: hex(report), certs }, ...(claimed === undefined ? {} : { workload_digest: claimed }) });
+  const snpGood = snpReport(bound);
+  const SNP_PIN = { measurements: { allow: [{ measurement: "a1".repeat(48) }] } };
+
+  const gateway = nearCase("gateway");
+  const quote = unhex(gateway.report.intel_quote);
+  const tdxNow = intel.fetched_at;
+  const intelShaped = intelShapedAuthorities({ notBefore: tdxNow - 3 * DAY, notAfter: tdxNow + 300 * DAY }, { quote, collateral: intel.collateral["near-gateway"] as any });
+  const tdxHost = { now: tdxNow, anchors: { intel_root_ca_der: intelShaped.root } };
+  const tdxQuote = intelShaped.quote([[TD.reportData, bound]]);
+  const tdx = (q: Uint8Array) => ({ tdx: { quote: hex(q) }, workload_digest: digest });
+  const register = (at: number) => hex(quote.slice(at, at + 48));
+  const TDX_PIN = { measurements: { allow: [{ mr_td: register(TD.mrTd), rtmr0: register(TD.rtmr0), rtmr1: register(TD.rtmr1), rtmr2: register(TD.rtmr2) }] } };
+
+  const authorities = nitroAuthorities(validity, 1);
+  const enclave = nitroLeaf(authorities.at(-1)!, { notBefore: NOW - 600, notAfter: NOW + 3 * 3600 });
+  const nitroHost = { now: NOW, anchors: { nitro_root_der_sha256: [hex(sha256(authorities[0]!.der))] } };
+  const nitroDoc = (userData: Uint8Array) => base64(nitroDocument({ timestampMs: NOW * 1000, certificate: enclave.der, cabundle: authorities.map((x) => x.der), userData }, enclave.key));
+  const pcr0 = hex(nitroPcrs().get(0)!);
+  const NITRO_PIN = { measurements: { allow: [{ pcr0 }] } };
+
+  const session = { tls_exporter: hex(exporter), nonce: hex(nonce), public_key: hex(key) };
+  const pinned = { ...session, workload_digest: digest };
+  const SNP = "quote tcb no-debug guest-policy channel-binding nonce key-binding workload measurements";
+  const TDX = "quote tcb no-debug channel-binding nonce key-binding workload measurements";
+  const NITRO = "quote no-debug channel-binding nonce key-binding workload measurements";
+  const unbound = ["channel-binding", "nonce", "key-binding", "workload"];
+  const request = (o: Record<string, unknown> = {}) => ({ provider: "browser-tee", evidence: snp(snpGood), expect: pinned, policy: { ...SNP_PIN, workload_manifest: manifest }, ...o });
+
+  // ----- browser-tee -----
+  vector({
+    name: "browser-tee-snp",
+    description: 'A browser-tee guest on SEV-SNP. Its report data is SHA-512("browser-tee/workload/v1" ‖ 0x00 ‖ tls_exporter ‖ nonce ‖ public_key ‖ workload_digest), given here so a port can check its own hash, and the manifest has the pinned digest.',
+    request: request(),
+    host: snpHost,
+    expect: { result: "ok", hardware: "sev-snp", binding: "workload/v1", trust_anchors: "custom", workload_digest: digest, checks: checks(SNP), facts: { report_data: hex(bound) } },
+  });
+  vector({
+    name: "browser-tee-tdx",
+    description: "The same workload on Intel TDX, with the firmware, kernel and initrd registers pinned beside it.",
+    request: request({ evidence: tdx(tdxQuote), policy: { ...TDX_PIN, workload_manifest: manifest }, collateral: { tdx: intelShaped.collateral } }),
+    host: tdxHost,
+    expect: { result: "ok", hardware: "tdx", binding: "workload/v1", workload_digest: digest, checks: checks(TDX) },
+  });
+  vector({
+    name: "browser-tee-nitro",
+    description: "The same workload in a Nitro enclave: the value is the document's user_data.",
+    request: request({ evidence: { nitro: { document: nitroDoc(bound) }, workload_digest: digest }, policy: { ...NITRO_PIN, workload_manifest: manifest } }),
+    host: nitroHost,
+    expect: { result: "ok", hardware: "nitro", workload_digest: digest, checks: checks(NITRO) },
+  });
+  vector({ name: "browser-tee-digest-without-manifest", description: "The digest alone is a pin: the manifest is optional.", request: request({ policy: SNP_PIN }), host: snpHost, expect: { result: "ok", workload_digest: digest, checks: checks(SNP) } });
+  vector({ name: "browser-tee-manifest-without-digest", description: "The manifest alone is a pin: its digest is what the evidence must be bound to.", request: request({ expect: session }), host: snpHost, expect: { result: "ok", workload_digest: digest, checks: checks(SNP) } });
+  vector({ name: "browser-tee-production-pins", description: "The same evidence under AMD's real roots: a valid manifest adds nothing to a chain that is not AMD's.", request: request(), host: { now: NOW }, expect: { result: "attestation_rejected", trust_anchors: "production", checks: rejectedQuote } });
+  vector({ name: "browser-tee-tampered-layer", description: "One layer digest changed in the manifest: it no longer has the pinned digest, though the evidence is bound to it.", request: request({ policy: { ...SNP_PIN, workload_manifest: tampered } }), host: snpHost, expect: { result: "workload_digest_mismatch", checks: checks(SNP, { fail: ["workload"] }) } });
+  vector({ name: "browser-tee-tampered-layer-without-digest", description: "The tampered manifest as the only pin: the evidence is for another workload.", request: request({ expect: session, policy: { ...SNP_PIN, workload_manifest: tampered } }), host: snpHost, expect: { result: "workload_digest_mismatch", checks: checks(SNP, { fail: ["workload"] }) } });
+  vector({
+    name: "browser-tee-other-workload",
+    description: "A genuine guest that is honestly bound to another workload than the pinned one.",
+    request: request({ evidence: snp(snpReport(workloadV1(other)), other) }),
+    host: snpHost,
+    expect: { result: "workload_digest_mismatch", checks: checks(SNP, { fail: ["workload"] }) },
+  });
+  vector({
+    name: "browser-tee-claims-the-pinned-workload",
+    description: "A guest bound to another workload that names the pinned one: the report data does not commit to what it names.",
+    request: request({ evidence: snp(snpReport(workloadV1(other))) }),
+    host: snpHost,
+    expect: { result: "attestation_rejected", checks: checks(SNP, { fail: unbound }) },
+  });
+  vector({ name: "browser-tee-observed-digest-missing", description: "Evidence that does not say which workload it is bound to.", request: request({ evidence: { snp: snp(snpGood).snp } }), host: snpHost, expect: { result: "workload_digest_missing", checks: checks(SNP, { fail: ["workload"] }) } });
+  vector({ name: "browser-tee-nothing-pinned", description: "A browser-tee request that pins no workload fails: a guest naming its own workload is not a check.", request: request({ expect: session, policy: SNP_PIN }), host: snpHost, expect: { result: "workload_digest_missing", checks: checks(SNP, { fail: ["workload"] }) } });
+  vector({ name: "browser-tee-observed-digest-malformed", description: "An observed digest in capitals.", request: request({ evidence: snp(snpGood, digest.toUpperCase()) }), host: snpHost, expect: { result: "evidence_malformed" } });
+  vector({ name: "browser-tee-pinned-digest-malformed", description: "A pinned digest that is one byte short.", request: request({ expect: { ...session, workload_digest: digest.slice(2) } }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "browser-tee-pinned-digest-uppercase", description: "A pinned digest in capitals, which other hex values may use and a digest may not.", request: request({ expect: { ...session, workload_digest: digest.toUpperCase() } }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "browser-tee-manifest-layer-size-negative", description: "A manifest with a negative layer size in the policy.", request: request({ policy: { ...SNP_PIN, workload_manifest: withLayer({ name: "x", sha256: app, bytes: -1 }) } }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "browser-tee-manifest-layer-digest-malformed", description: "A manifest with a layer that is not pinned to a digest.", request: request({ policy: { ...SNP_PIN, workload_manifest: withLayer({ name: "x", sha256: "latest" }) } }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "browser-tee-manifest-null", description: "A manifest that became null on its way to JSON is not no manifest.", request: request({ policy: { ...SNP_PIN, workload_manifest: null } }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "browser-tee-snp-tampered-report", description: "One bit of the report changed after signing, with a valid manifest: the hardware check decides, and it is the only check.", request: request({ evidence: snp(flip(snpGood, 0x90)) }), host: snpHost, expect: { result: "attestation_rejected", checks: rejectedQuote } });
+  vector({ name: "browser-tee-tdx-tampered-quote", description: "The same on TDX.", request: request({ evidence: tdx(flip(tdxQuote, TD.mrTd)), policy: { ...TDX_PIN, workload_manifest: manifest }, collateral: { tdx: intelShaped.collateral } }), host: tdxHost, expect: { result: "attestation_rejected", checks: rejectedQuote } });
+  vector({ name: "browser-tee-other-key", description: "The evidence is bound to another session key than the caller will encrypt to.", request: request({ expect: { ...pinned, public_key: "99".repeat(32) } }), host: snpHost, expect: { result: "attestation_rejected", checks: checks(SNP, { fail: unbound }) } });
+  vector({ name: "browser-tee-relayed", description: "The evidence seen over another TLS connection.", request: request({ expect: { ...pinned, tls_exporter: "99".repeat(32) } }), host: snpHost, expect: { result: "attestation_rejected", checks: checks(SNP, { fail: unbound }) } });
+  vector({ name: "browser-tee-key-not-given", description: "Without the session key the binding cannot be checked.", request: request({ expect: { tls_exporter: hex(exporter), nonce: hex(nonce), workload_digest: digest } }), host: snpHost, expect: { result: "attestation_rejected", checks: checks(SNP, { fail: unbound }) } });
+  vector({ name: "browser-tee-key-wrong-length", description: "The session key is 32 bytes.", request: request({ expect: { ...pinned, public_key: "c3".repeat(33) } }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "browser-tee-measurement-changed", description: "The pinned workload in a guest whose launch measurement is not accepted.", request: request({ policy: { measurements: { allow: [{ measurement: "b2".repeat(48) }] } } }), host: snpHost, expect: { result: "measurements_changed", checks: checks(SNP, { fail: ["measurements"] }) } });
+  vector({ name: "browser-tee-no-measurement-policy", description: "No measurement policy: the measurements check fails, as everywhere.", request: request({ policy: {} }), host: snpHost, expect: { result: "measurements_changed", checks: checks(SNP, { fail: ["measurements"] }) } });
+  vector({ name: "browser-tee-any-measurements", description: "The guest writes the digest itself, so under \"any\" a foreign guest could write the pinned one: refused.", request: request({ policy: ANY }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "browser-tee-firmware-pinned-alone", description: "On TDX mr_td covers the firmware only: a host could boot it with its own kernel, which writes the pinned digest.", request: request({ evidence: tdx(tdxQuote), policy: { measurements: { allow: [{ mr_td: register(TD.mrTd) }] } }, collateral: { tdx: intelShaped.collateral } }), host: tdxHost, expect: { result: "unsupported_request" } });
+  vector({ name: "browser-tee-workload-check-not-optional", description: "The workload check cannot be waived.", request: request({ policy: { ...SNP_PIN, optional_checks: ["workload"] } }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "browser-tee-weaker-binding", description: "browser-tee offers no binding that leaves the workload out.", request: request({ binding: "channel/v1" }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "browser-tee-inspect", description: "What browser-tee evidence needs, before anything is pinned.", op: "inspect", request: { provider: "browser-tee", evidence: snp(snpGood) }, host: snpHost, expect: { result: "ok", hardware: "sev-snp", binding: "workload/v1", needs: [] } });
+
+  // ----- every other provider -----
+  for (const provider of ["gcp-cvm", "tank", "sandbox", "custom"]) {
+    vector({ name: `${provider}-workload`, description: `The same evidence through ${provider}, which offers workload/v1 beside its default binding.`, request: request({ provider, binding: "workload/v1" }), host: snpHost, expect: { result: "ok", binding: "workload/v1", workload_digest: digest, checks: checks(SNP) } });
+    vector({ name: `${provider}-workload-tampered-layer`, description: `A tampered layer through ${provider}.`, request: request({ provider, binding: "workload/v1", policy: { ...SNP_PIN, workload_manifest: tampered } }), host: snpHost, expect: { result: "workload_digest_mismatch", checks: checks(SNP, { fail: ["workload"] }) } });
+  }
+  const awsNitro = { provider: "aws-nitro", binding: "workload/v1" };
+  vector({ name: "aws-nitro-workload", description: "aws-nitro with workload/v1: the digest stands beside the document.", request: request({ ...awsNitro, evidence: { document: nitroDoc(bound), workload_digest: digest }, policy: NITRO_PIN }), host: nitroHost, expect: { result: "ok", workload_digest: digest, checks: checks(NITRO) } });
+  vector({ name: "aws-nitro-workload-digest-missing", description: "A Nitro document with no observed digest beside it.", request: request({ ...awsNitro, evidence: { document: nitroDoc(bound) }, policy: NITRO_PIN }), host: nitroHost, expect: { result: "workload_digest_missing", checks: checks(NITRO, { fail: ["workload"] }) } });
+  {
+    const compose = '{"name":"browser","services":{}}';
+    const composeHash = sha256(ascii(compose));
+    const log: DstackEvent[] = [["compose-hash", composeHash]];
+    const dstackQuote = intelShaped.quote([[TD.reportData, bound], [TD.mrConfigId, cat(new Uint8Array([1]), composeHash, filled(15, 0))], [TD.rtmr3, dstackRtmr3(log)]]);
+    const evidence = { quote: hex(dstackQuote), event_log: dstackEventLog(log), app_compose: compose, workload_digest: digest };
+    const DSTACK = "quote tcb no-debug channel-binding nonce key-binding workload rtmr3 compose measurements";
+    const phala = { provider: "phala-dstack", binding: "workload/v1", policy: { ...TDX_PIN, workload_manifest: manifest }, collateral: { tdx: intelShaped.collateral } };
+    vector({ name: "phala-dstack-workload", description: "A dstack guest with workload/v1: the workload check stands beside the event log and compose checks.", request: request({ ...phala, evidence }), host: tdxHost, expect: { result: "ok", workload_digest: digest, checks: checks(DSTACK) } });
+    vector({ name: "phala-dstack-workload-mismatch", description: "The same guest against another pinned workload.", request: request({ ...phala, evidence, expect: { ...session, workload_digest: other }, policy: TDX_PIN }), host: tdxHost, expect: { result: "workload_digest_mismatch", checks: checks(DSTACK, { fail: ["workload"] }) } });
+  }
+  vector({ name: "digest-not-read-by-the-binding", description: "A workload digest under a binding that does not commit to one: refused, not ignored.", request: request({ provider: "gcp-cvm", binding: "channel/v1", expect: { tls_exporter: hex(exporter), nonce: hex(nonce), workload_digest: digest }, policy: SNP_PIN }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "manifest-not-read-by-the-binding", description: "The same for a manifest.", request: request({ provider: "gcp-cvm", expect: { report_data: hex(bound) } }), host: snpHost, expect: { result: "unsupported_request" } });
+
+  // ----- a rule of the provider's own -----
+  const rule = { hash: "sha256", parts: [{ utf8: "acme/v3" }, { expect: "nonce" }, { expect: "workload_digest" }] };
+  const ruled = snp(snpReport(sha256(cat(ascii("acme/v3"), nonce, unhex(digest)))));
+  const RULE = "quote tcb no-debug guest-policy nonce workload measurements";
+  vector({ name: "rule-with-workload-digest", description: "A rule given as data that commits to the nonce and the workload digest.", request: request({ provider: "custom", binding: rule, evidence: ruled, expect: { nonce: hex(nonce), workload_digest: digest } }), host: snpHost, expect: { result: "ok", binding: "rule", workload_digest: digest, checks: checks(RULE) } });
+  vector({ name: "rule-with-workload-digest-only", description: "A workload digest is no nonce: a rule of it alone binds the evidence to nobody.", request: request({ provider: "custom", binding: { hash: "sha256", parts: [{ expect: "workload_digest" }] }, expect: { workload_digest: digest } }), host: snpHost, expect: { result: "unsupported_request" } });
+  vector({ name: "rule-with-workload-digest-of-another-length", description: "A workload digest is 32 bytes.", request: request({ provider: "custom", binding: { hash: "sha256", parts: [{ expect: "nonce" }, { expect: "workload_digest", bytes: 20 }] }, expect: { nonce: hex(nonce), workload_digest: digest } }), host: snpHost, expect: { result: "unsupported_request" } });
 }
 
 // ---------- write ----------

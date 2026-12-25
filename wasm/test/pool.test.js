@@ -89,7 +89,7 @@ test("auto picks shared memory where it exists (Node always has it)", async () =
   const pool = await VerifierPool.create({ size: 2 });
   try {
     assert.equal(pool.mode, "shared");
-    assert.equal(pool.providers().length, 8);
+    assert.equal(pool.providers().length, 9);
   } finally {
     await pool.close();
   }
@@ -137,4 +137,25 @@ test("a script that only awaits the pool is not cut short, and an idle pool does
   `;
   const output = await new Promise((resolve, reject) => execFile(process.execPath, ["--input-type=module", "-e", script], { timeout: 30_000 }, (error, stdout) => (error ? reject(error) : resolve(stdout))));
   assert.equal(output.trim(), Array(12).fill("unsupported_request").join(","));
+});
+
+for (const mode of ["workers", "shared", "inline"]) {
+  test(`${mode}: a batch of one good workload and its forgeries passes only the good one`, async () => {
+    const names = ["browser-tee-snp", "browser-tee-tampered-layer", "browser-tee-observed-digest-missing", "browser-tee-snp-tampered-report", "browser-tee-tdx"];
+    const batch = names.map((name) => vectors.find((vector) => vector.name === name));
+    const pool = await VerifierPool.create({ mode, size: mode === "inline" ? 0 : 2 });
+    try {
+      const verdicts = await pool.verifyBatch(batch.map(({ request, host }) => ({ request, host })));
+      assert.deepEqual(verdicts.map((verdict) => [verdict.result, verdict.workload_digest]), batch.map(({ expect }) => [expect.result, expect.workload_digest]));
+      assert.deepEqual(verdicts.map((verdict) => verdict.ok), [true, false, false, false, true]);
+    } finally {
+      await pool.close();
+    }
+  });
+}
+
+test("computeWorkloadDigest gives the digest of the shared vector and refuses a malformed manifest", () => {
+  const { input, expect } = allVectors().find((vector) => vector.name === "digest-fixed-value");
+  assert.equal(engine.computeWorkloadDigest(input.manifest), expect.value.value);
+  assert.throws(() => engine.computeWorkloadDigest({ ...input.manifest, layers: [] }), EngineError);
 });

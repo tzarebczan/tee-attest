@@ -12,6 +12,7 @@ use crate::hardware::{self, Details, HardwareError, HardwareFacts};
 use crate::model::{BINDING_CHECKS, Check, CheckName, ENGINE, MeasurementPolicy, Policy, Request, Verdict};
 use crate::providers::{self, Bundle, DstackWorkload, ProviderAdapter, ProviderInfo};
 use crate::trust::Host;
+use crate::workload::{WorkloadClaim, WorkloadManifest, compute_workload_digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -35,13 +36,21 @@ pub fn verify_with_adapter(adapter: &dyn ProviderAdapter, request: &Request, hos
 struct Prepared {
     bundle: Bundle,
     expected: Expected,
+    /// Set when the binding commits to a workload digest.
+    workload: Option<WorkloadClaim>,
 }
 
 fn prepare(adapter: &dyn ProviderAdapter, request: &Request) -> Result<Prepared, VerifyError> {
     request.policy.validate()?;
     let mut bundle = adapter.bundle(request)?;
-    let expected = Expected::parse(&request.expect)?;
+    let mut expected = Expected::parse(&request.expect)?;
     bundle.binding.validate(&expected, &bundle.hardware.kind)?;
+    let workload = workload_claim(&bundle, request)?;
+    if let Some(claim) = &workload {
+        // The hash is checked over the digest the evidence names, so that a guest running another
+        // workload is told apart from evidence bound to nobody. `workload` compares it with the pin.
+        expected.workload_digest = claim.observed.as_ref().or(claim.pinned.as_ref()).and_then(|digest| hex::decode(digest).ok());
+    }
     if bundle.dstack.is_some() && bundle.hardware.kind != "tdx" {
         return Err(VerifyError::unsupported("a dstack workload needs a TDX quote"));
     }
@@ -60,11 +69,28 @@ fn prepare(adapter: &dyn ProviderAdapter, request: &Request) -> Result<Prepared,
             }
         }
     }
-    Ok(Prepared { bundle, expected })
+    Ok(Prepared { bundle, expected, workload })
+}
+
+/// What the request pins and what the evidence names, for a binding that commits to a workload.
+fn workload_claim(bundle: &Bundle, request: &Request) -> Result<Option<WorkloadClaim>, VerifyError> {
+    let manifest = request.policy.workload_manifest.as_ref().map(compute_workload_digest).transpose()?;
+    if !bundle.binding.commits_to_workload() {
+        if manifest.is_some() {
+            return Err(VerifyError::unsupported(format!(
+                "policy.workload_manifest is not checked by the {} binding of this request; remove it or use the workload/v1 binding",
+                bundle.binding.name()
+            )));
+        }
+        return Ok(None);
+    }
+    request.policy.require_pinned_guest()?;
+    let pinned = request.expect.workload_digest.clone().or_else(|| manifest.clone());
+    Ok(Some(WorkloadClaim { pinned, manifest, observed: bundle.workload_digest.clone() }))
 }
 
 fn judge(adapter: &dyn ProviderAdapter, request: &Request, host: &Host) -> Result<Verdict, VerifyError> {
-    let Prepared { bundle, expected } = prepare(adapter, request)?;
+    let Prepared { bundle, expected, workload } = prepare(adapter, request)?;
     let policy = &request.policy;
     let kind = bundle.hardware.kind.clone();
     let verifier = hardware::verifier(&kind).ok_or_else(|| VerifyError::unsupported(format!("no verifier for {kind} evidence")))?;
@@ -79,6 +105,7 @@ fn judge(adapter: &dyn ProviderAdapter, request: &Request, host: &Host) -> Resul
         checks: vec![],
         facts: Map::new(),
         measurements: BTreeMap::new(),
+        workload_digest: None,
         error: None,
         engine: ENGINE,
     };
@@ -119,8 +146,15 @@ fn judge(adapter: &dyn ProviderAdapter, request: &Request, host: &Host) -> Resul
     if !outcomes.iter().any(|(name, _, _)| BINDING_CHECKS.contains(name)) {
         add(CheckName::Nonce, false, "the evidence is bound to nothing the caller expects and could be a replay".into());
     }
+    let bound = outcomes.iter().all(|(_, ok, _)| *ok);
     for (name, ok, detail) in outcomes {
         add(name, ok, detail);
+    }
+    let workload = workload.map(|claim| claim.judge(bound));
+    match &workload {
+        Some(Ok(digest)) => add(CheckName::Workload, true, format!("the evidence is bound to the pinned workload digest {}", short_hex(digest))),
+        Some(Err((_, why))) => add(CheckName::Workload, false, why.clone()),
+        None => {}
     }
     freshness(&facts, policy, host, &mut add);
 
@@ -146,9 +180,14 @@ fn judge(adapter: &dyn ProviderAdapter, request: &Request, host: &Host) -> Resul
         "ok"
     } else if failed.iter().all(|name| *name == CheckName::Measurements) {
         "measurements_changed"
+    } else if let Some(Err((result, _))) = &workload
+        && failed == [CheckName::Workload]
+    {
+        result
     } else {
         "attestation_rejected"
     };
+    verdict.workload_digest = workload.and_then(Result::ok).filter(|_| verdict.ok);
     verdict.checks = checks;
     verdict.facts = facts.facts;
     verdict.measurements = measurements;
@@ -398,6 +437,12 @@ struct HostOnly {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WorkloadDigestCall {
+    manifest: WorkloadManifest,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExporterCall {
     /// `sha256` or `sha384`: the cipher suite's hash.
     hash: String,
@@ -424,7 +469,7 @@ pub fn call_bytes(op: &[u8], input: &[u8]) -> String {
 }
 
 /// The JSON interface every surface shares (UNIVERSAL §10): `op` is `verify`, `inspect`,
-/// `providers`, `tls13_exporter` or `version`. Never panics on its input; a request that does
+/// `providers`, `tls13_exporter`, `workload_digest` or `version`. Never panics on its input; a request that does
 /// not parse is an `unsupported_request` error.
 pub fn call_json(op: &str, input: &str) -> String {
     match op {
@@ -463,6 +508,13 @@ pub fn call_json(op: &str, input: &str) -> String {
                 Err(why) => error_json(&VerifyError::unsupported(why)),
             }
         }
+        "workload_digest" => match serde_json::from_str::<WorkloadDigestCall>(input) {
+            Ok(call) => match compute_workload_digest(&call.manifest) {
+                Ok(value) => json!({ "value": value }).to_string(),
+                Err(error) => error_json(&error),
+            },
+            Err(e) => error_json(&VerifyError::unsupported(format!("the call does not parse: {e}"))),
+        },
         "version" => json!({
             "engine": ENGINE,
             "hardware": hardware::VERIFIERS.iter().map(|v| v.kind()).collect::<Vec<_>>(),

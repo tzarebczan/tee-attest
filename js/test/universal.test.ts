@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { expect, it } from "vitest";
 import { Engine } from "../../wasm/js/index.js";
-import { call, inspect, verify, type Host, type Request } from "../src/universal/index.ts";
+import { EngineError, call, computeWorkloadDigest, inspect, verify, type Host, type Request } from "../src/universal/index.ts";
 
 type Vector = { name: string; op?: string; request: Request; host: Host; input?: unknown; expect: { needs?: unknown[] } };
 const { allVectors, disagreements } = createRequire(import.meta.url)("../../wasm/test/vector-check.js") as {
@@ -40,6 +40,15 @@ for (const vector of vectors) {
     }
   });
 }
+
+it("computeWorkloadDigest gives the digest of the shared vectors in both engines", () => {
+  const { input, expect: wanted } = vectors.find((v) => v.name === "digest-fixed-value")! as unknown as { input: { manifest: Parameters<typeof computeWorkloadDigest>[0] }; expect: { value: { value: string } } };
+  expect(computeWorkloadDigest(input.manifest)).toBe(wanted.value.value);
+  expect(wasm.computeWorkloadDigest(input.manifest)).toBe(wanted.value.value);
+  const lossy = { ...input.manifest, layers: [{ ...input.manifest.layers[0]!, bytes: Number.NaN }] };
+  expect(() => computeWorkloadDigest(lossy)).toThrow(EngineError);
+  expect(() => wasm.computeWorkloadDigest(lossy)).toThrow(/not a finite number/);
+});
 
 it("refuses holes in request arrays before serialization", async () => {
   const request = { provider: "custom", evidence: {}, policy: { optional_checks: new Array(2) } };

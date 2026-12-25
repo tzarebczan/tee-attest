@@ -10,6 +10,7 @@ declare const EXPECTED_BOUNDS: {
     readonly public_key: readonly [1, 1024];
     readonly tls_exporter: readonly [32, 32];
     readonly tls_spki_sha256: readonly [32, 32];
+    readonly workload_digest: readonly [32, 32];
 };
 type ExpectedName = keyof typeof EXPECTED_BOUNDS;
 /** The caller's expectations, decoded and size-checked. */
@@ -42,11 +43,19 @@ export type Binding = {
 };
 /** `channel/v1`: `SHA-512("tee-attest/channel/v1" ‖ 0x00 ‖ tls_exporter ‖ nonce)`. */
 export declare const channelV1: () => HashRule;
+export declare const WORKLOAD_V1_DOMAIN = "browser-tee/workload/v1";
+/**
+ * `workload/v1`: `SHA-512("browser-tee/workload/v1" ‖ 0x00 ‖ tls_exporter ‖ nonce ‖ public_key ‖
+ * workload_digest)`, as browser-tee guests compute it. The key is 32 bytes (X25519 or Ed25519).
+ */
+export declare const workloadV1: () => HashRule;
 /** Refuse a rule that binds nothing, or that this engine cannot compute. */
 export declare function validateRule(rule: HashRule): void;
 /** Resolve a request's choice against what an adapter offers. `offered[0]` is the default. */
 export declare function resolveBinding(spec: BindingSpec | undefined, offered: readonly string[], provider: string): Binding;
 export declare function bindingName(binding: Binding): string;
+/** Whether the evidence commits to a workload digest under this rule: adds the `workload` check. */
+export declare const commitsToWorkload: (binding: Binding) => boolean;
 export declare function validateHardware(binding: Binding, hardware: string): void;
 /** Refuse a rule the hardware cannot carry, and expectations the rule would not check. */
 export declare function validateBinding(binding: Binding, expected: Expected, hardware: string): void;
