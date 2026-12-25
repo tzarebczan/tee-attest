@@ -100,6 +100,7 @@ Gaps of the engine as a whole (each adapter's own are listed by the `providers` 
   firmware only, and on a writable root disk whoever controls the disk can claim any digest.
 - **The vTPM path of Google's `go-tpm-tools`** (a TPM quote that carries the TEE report) is
   not read. Pass the TEE report itself (`configfs-tsm` `outblob`, and `auxblob` for SEV-SNP).
+  The separate `evidence.tpm` field accepts a raw quote bound to the report hash (UNIVERSAL §8.4).
 - **A browser page cannot use `channel/v1`**: `fetch` does not expose the TLS exporter. A
   page can verify hardware and a nonce; binding to the channel needs a server runtime.
 - **The cryptography crates are not all independently audited** (UNIVERSAL §13).

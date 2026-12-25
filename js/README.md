@@ -151,6 +151,23 @@ Pass an optional `AbortSignal` to a fresh `attest` call to cancel provider evide
 and prevent a pending measurement decision from committing pins. A commit that has already
 started cannot be rolled back. Cached calls continue to share their own attestation.
 
+## Universal engine
+
+`@tzarebczan/tee-attest/universal` exports asynchronous `verify(request, host?)` and
+`inspect(request, host?)` for hardware evidence, including `browser-tee`. See
+[UNIVERSAL §8](../spec/UNIVERSAL.md) for workload, TDX UKI and TPM policy. `inspect` never verifies.
+
+With `evidence.tpm` or `policy.tpm`, the complete call goes to the Rust engine embedded in
+`embedded/tpm.js`. No separate WASM package, URL or loader is needed. If a browser policy
+blocks WebAssembly, these calls fail with `verifier_unavailable`; other calls stay in JS.
+Rebuild this chunk after changing `wasm/pkg/` or `wasm/js/abi.js` with `node js/build-tpm.mjs`
+from the repository root. `pnpm check` checks the committed chunk against those inputs.
+
+Set `policy.tpm.required: true` to require a quote. `ak_spki_sha256` or `root_ca_pem` alone
+select trust, not presence. Check for a passing `tpm` check and `facts.tpm.verified` before
+relying on measured boot. With `expected_pcr4_boot_digest`, also pin `policy.tpm.pcrs["4"]`
+to a reviewed final value: replay authenticates only the PCRs actually quoted.
+
 ## Adding a provider
 
 Implement `Provider` (`src/providers/types.ts`): `fetchEvidence(model, nonce, fetch)` returns

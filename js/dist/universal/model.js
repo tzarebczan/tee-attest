@@ -27,7 +27,7 @@ export class VerifyError extends Error {
 }
 export const CHECK_NAMES = [
     "quote", "tcb", "no-debug", "guest-policy", "nonce", "report-data", "channel-binding", "signer-binding", "key-binding",
-    "tls-observed", "workload", "freshness", "rtmr3", "compose", "gpu", "measurements",
+    "tls-observed", "workload", "freshness", "rtmr3", "compose", "gpu", "measurements", "tpm",
 ];
 /** The only checks a policy may mark optional (SPEC §5). The others are the trust anchors. */
 export const OPTIONAL_ALLOWED = ["tcb", "rtmr3", "compose", "gpu"];

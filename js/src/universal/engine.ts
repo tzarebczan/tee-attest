@@ -9,7 +9,7 @@ import { type DstackEvent, EventLogError, composeHashOf, decodeEventLog, eventVa
 import { certificates, hexDecode, hexEncode, shortHex } from "./encoding.ts";
 import { tls13ExporterBytes } from "./exporter.ts";
 import { HARDWARE_KINDS, HardwareError, type HardwareEvidence, type HardwareFacts, type Inspection as HardwareInspection } from "./hardware.ts";
-import { JsonError, parseJson } from "./json.ts";
+import { type Json, JsonError, parseJson } from "./json.ts";
 import { BINDING_CHECKS, type Host, type Policy, type Request, Unreadable, VerifyError, call as readCall, exporterCall, hostOnly, requirePinnedGuest, validatePolicy, workloadDigestCall } from "./model.ts";
 import * as nitro from "./nitro.ts";
 import { type Adapter, type Bundle, type DstackWorkload, findProvider, listProviders } from "./providers.ts";
@@ -403,6 +403,37 @@ export function version(): VersionInfo {
   };
 }
 
+// Inspect the same JSON we send to Rust, before the non-TPM readers reject the new fields.
+// serde also reads structs as positional arrays; account for both representations.
+function routeCall(value: Json) {
+  const field = (object: Json | undefined, name: string, index: number) =>
+    object instanceof Map ? object.get(name) : Array.isArray(object) ? object[index] : undefined;
+  const request = field(value, "request", 0);
+  const policy = field(request, "policy", 3);
+  const evidence = field(request, "evidence", 1);
+  if (field(policy, "tpm", 7) !== undefined || field(evidence, "tpm", 6) !== undefined) {
+    const provider = field(request, "provider", 0);
+    return { delegate: true as const, provider: typeof provider === "string" ? provider : "" };
+  }
+  return { delegate: false as const, ...readCall(value) };
+}
+
+let tpmEngine: ReturnType<typeof import("../../embedded/tpm.js").load> | undefined;
+
+async function callWithTpm(op: "verify" | "inspect", text: string, provider: string): Promise<unknown> {
+  try {
+    tpmEngine ??= import("../../embedded/tpm.js").then(({ load }) => load());
+    const engine = await tpmEngine;
+    // No host defaults here: forward the original bytes (including now, anchors, providers,
+    // collateral and the entire policy). Use the complete verdict, not a merged set of checks.
+    return JSON.parse(engine.callBytes(op, new TextEncoder().encode(text)));
+  } catch {
+    tpmEngine = undefined;
+    const error = VerifyError.unavailable("the embedded WebAssembly engine for TPM verification is unavailable", []);
+    return op === "verify" ? failed(provider, error) : { error: errorInfo(error) };
+  }
+}
+
 /**
  * The JSON interface every surface shares (UNIVERSAL §10): `op` is `verify`, `inspect`,
  * `providers`, `tls13_exporter`, `workload_digest` or `version`, and `text` is the call as JSON text. A call that
@@ -410,14 +441,12 @@ export function version(): VersionInfo {
  */
 export async function callText(op: string, text: string): Promise<unknown> {
   switch (op) {
-    case "verify": {
-      const parsed = read(text, readCall);
-      if ("why" in parsed) return failed("", unparsed(parsed.why));
-      return verifyRequest(parsed.value.request, parsed.value.host);
-    }
+    case "verify":
     case "inspect": {
-      const parsed = read(text, readCall);
-      if ("why" in parsed) return { error: errorInfo(unparsed(parsed.why)) };
+      const parsed = read(text, routeCall);
+      if ("why" in parsed) return op === "verify" ? failed("", unparsed(parsed.why)) : { error: errorInfo(unparsed(parsed.why)) };
+      if (parsed.value.delegate) return callWithTpm(op, text, parsed.value.provider);
+      if (op === "verify") return verifyRequest(parsed.value.request, parsed.value.host);
       try {
         return inspectRequest(parsed.value.request, parsed.value.host);
       } catch (error) {

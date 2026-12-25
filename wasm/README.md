@@ -22,6 +22,10 @@ if (!verdict.ok) throw new Error(`not verified: ${verdict.result}`);
 `verdict.checks` lists every check with its outcome. `ok` is true only when every check that
 is not optional passed. Bad evidence never throws: it is a verdict.
 
+The JavaScript port also embeds `pkg/tee_attest.wasm` and `js/abi.js` for TPM calls. After
+changing either input, run `node js/build-tpm.mjs` from the repository root with the JavaScript
+package's dev dependencies installed, and commit `js/embedded/tpm.js` with the change.
+
 ## What the module can and cannot do
 
 The module has **no imports**. It cannot open a connection, read a clock, draw randomness or
