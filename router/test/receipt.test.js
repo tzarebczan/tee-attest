@@ -22,7 +22,7 @@ test("a receipt round trip: what was verified, for which request, signed with Ed
   assert.equal(RECEIPT_TYPE, "tee-attest-receipt+jws");
 
   const payload = await verifyReceipt(jws, key.publicJwk, { now: MILAN_NOW + 5 });
-  assert.deepEqual(Object.keys(payload), ["iss", "iat", "engine", "provider", "hardware", "binding", "trust_anchors", "ok", "result", "checks", "measurements", "expect", "evidence_sha256", "request_sha256", "verified_at"]);
+  assert.deepEqual(Object.keys(payload), ["iss", "iat", "engine", "provider", "hardware", "binding", "trust_anchors", "ok", "result", "checks", "measurements", "workload_digest", "expect", "evidence_sha256", "request_sha256", "verified_at"]);
   assert.equal(payload.iss, "router.example");
   assert.equal(payload.iat, MILAN_NOW);
   assert.equal(payload.verified_at, good.host.now);
@@ -235,4 +235,28 @@ test("a router without a key signs nothing and says so", async () => {
   assert.equal(router.stats().verdicts.ok, 0);
   const wrongType = await call(router, "/v1/verify", { request: milan.request, receipt: "yes" });
   assert.equal(wrongType.status, 400);
+});
+
+test("the verified workload digest is in the receipt, and one that was not verified is not", async () => {
+  const key = await generateReceiptKey();
+  const receiptFor = async (name) => {
+    const { request, host } = vector("workload.json", name);
+    const { now, ...fixed } = host;
+    const router = createRouter({ engine, host: fixed, now: () => now, receipts: key });
+    const answer = await call(router, "/v1/verify", { request, receipt: true });
+    assert.equal(answer.status, 200, name);
+    return verifyReceipt(answer.body.receipt, key.publicJwk, { now, request });
+  };
+  const good = await receiptFor("browser-tee-snp");
+  assert.deepEqual([good.ok, good.provider, good.binding, good.workload_digest], [true, "browser-tee", "workload/v1", vector("workload.json", "browser-tee-snp").expect.workload_digest]);
+  for (const [name, result] of [["browser-tee-tampered-layer", "workload_digest_mismatch"], ["browser-tee-observed-digest-missing", "workload_digest_missing"], ["browser-tee-snp-tampered-report", "attestation_rejected"], ["browser-tee-measurement-changed", "measurements_changed"]]) {
+    const bad = await receiptFor(name);
+    assert.deepEqual([bad.ok, bad.result, bad.workload_digest], [false, result, null], name);
+  }
+});
+
+test("/v1/providers lists browser-tee", async () => {
+  const router = createRouter({ engine });
+  const { providers } = (await call(router, "/v1/providers")).body;
+  assert.deepEqual(providers.find((provider) => provider.id === "browser-tee")?.bindings, ["workload/v1"]);
 });

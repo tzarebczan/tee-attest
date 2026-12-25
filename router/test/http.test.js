@@ -49,7 +49,7 @@ test("a body that is not the JSON this path takes is 400 unsupported_request", a
     assert.ok(isJsonNoStore(answer), what);
   }
   assert.deepEqual(vendors.requests, []);
-  assert.deepEqual(Object.values(router.stats().verdicts), [0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(Object.values(router.stats().verdicts), [0, 0, 0, 0, 0, 0, 0, 0]);
 });
 
 test("a body that tries to set the time, the trust anchors or the providers is refused", async () => {
@@ -177,7 +177,7 @@ test("every answer is JSON with no-store, and the read-only routes say what they
     assert.equal(answer.headers.get("access-control-allow-origin"), "*");
     assert.equal(answer.headers.get("x-content-type-options"), "nosniff");
   }
-  assert.deepEqual(router.stats().verdicts, { ok: 1, attestation_rejected: 1, measurements_changed: 0, evidence_malformed: 0, unsupported_request: 0, verifier_unavailable: 0 });
+  assert.deepEqual(router.stats().verdicts, { ok: 1, attestation_rejected: 1, measurements_changed: 0, workload_digest_missing: 0, workload_digest_mismatch: 0, evidence_malformed: 0, unsupported_request: 0, verifier_unavailable: 0 });
 
   // A router's own registrations are listed after the built-in providers.
   const acme = vector("providers.json", "registered-provider-listed").input.host;

@@ -9,7 +9,7 @@ use crate::model::{BindingSpec, Request};
 
 pub struct Custom;
 
-const OFFERED: [&str; 4] = ["raw", "fields", "channel/v1", "rule"];
+pub(super) const OFFERED: [&str; 5] = ["raw", "fields", "channel/v1", "workload/v1", "rule"];
 
 impl ProviderAdapter for Custom {
     fn info(&self) -> ProviderInfo {
@@ -18,7 +18,7 @@ impl ProviderAdapter for Custom {
             title: "Any provider (canonical evidence)".into(),
             status: "supported",
             hardware: kinds(&HARDWARE_KINDS),
-            evidence: "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, optionally event_log and app_compose with tdx".into(),
+            evidence: "{ tdx: { quote } } | { snp: { report, certs | cert_table } } | { nitro: { document } }, optionally event_log and app_compose with tdx, and workload_digest for the workload/v1 binding".into(),
             bindings: kinds(&OFFERED),
             gaps: vec!["Nothing provider-specific is known here: the binding and the measurements to accept are the caller's to state.".into()],
             builtin: true,
@@ -26,11 +26,11 @@ impl ProviderAdapter for Custom {
     }
 
     fn bundle(&self, request: &Request) -> Result<Bundle, VerifyError> {
-        let (hardware, dstack) = canonical(&request.evidence, &self.info().hardware, "custom")?;
+        let evidence = canonical(&request.evidence, &self.info().hardware, "custom")?;
         // Nitro's own fields are its default; TDX and SEV-SNP default to the exact report data.
-        let default: BindingSpec = BindingSpec::Named(if hardware.kind == "nitro" { "fields" } else { "raw" }.into());
+        let default: BindingSpec = BindingSpec::Named(if evidence.hardware.kind == "nitro" { "fields" } else { "raw" }.into());
         let binding = Binding::resolve(Some(request.binding.as_ref().unwrap_or(&default)), &OFFERED, "custom")?;
-        Ok(Bundle { hardware, binding, dstack, gpu: None })
+        Ok(evidence.bundle(binding))
     }
 }
 
@@ -60,9 +60,11 @@ impl ProviderAdapter for Described<'_> {
         if request.binding.is_some() {
             return Err(VerifyError::unsupported(format!("{id} has one binding, fixed when it was registered; remove `binding`")));
         }
-        let (hardware, dstack) = canonical(&request.evidence, &self.0.hardware, id)?;
+        let mut evidence = canonical(&request.evidence, &self.0.hardware, id)?;
         let binding = Binding::resolve(Some(&self.0.binding), &OFFERED, id)?;
-        let dstack = if self.0.dstack { Some(dstack.unwrap_or_default()) } else { dstack };
-        Ok(Bundle { hardware, binding, dstack: dstack.map(|d: DstackWorkload| d), gpu: None })
+        if self.0.dstack {
+            evidence.dstack.get_or_insert_with(DstackWorkload::default);
+        }
+        Ok(evidence.bundle(binding))
     }
 }

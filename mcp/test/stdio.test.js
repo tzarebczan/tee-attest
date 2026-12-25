@@ -44,8 +44,8 @@ describe("the command over stdio with the SDK's client", () => {
     assert.equal(LATEST_PROTOCOL_VERSION, "2025-11-25", "the SDK asks for the version this server calls newest");
   });
 
-  test("tools/list has the four tools, each with schemas and honest annotations", () => {
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), ["list_providers", "verify_enclave", "verify_provider", "verify_quote"]);
+  test("tools/list has the five tools, each with schemas and honest annotations", () => {
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ["list_providers", "verify_attestation", "verify_enclave", "verify_provider", "verify_quote"]);
     for (const tool of tools) {
       assert.equal(tool.inputSchema.type, "object", tool.name);
       assert.equal(tool.inputSchema.additionalProperties, false, `${tool.name} takes no field it does not name`);
@@ -71,7 +71,7 @@ describe("the command over stdio with the SDK's client", () => {
     const result = await session.client.callTool({ name: "list_providers", arguments: {} });
     assert.equal(result.isError, false);
     const ids = result.structuredContent.providers.map((provider) => provider.id);
-    assert.deepEqual(ids, ["near", "venice", "phala-dstack", "gcp-cvm", "aws-nitro", "tank", "sandbox", "custom"]);
+    assert.deepEqual(ids, ["near", "venice", "phala-dstack", "gcp-cvm", "aws-nitro", "tank", "sandbox", "browser-tee", "custom"]);
     assert.equal(result.structuredContent.custom_trust_anchors, false);
     assert.deepEqual(result.structuredContent.providers.filter((provider) => provider.live_check).map((provider) => provider.id), ["near", "venice"]);
     assert.match(textOf(result), /aws-nitro/);

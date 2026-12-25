@@ -17,7 +17,7 @@ WASM = ROOT / "wasm" / "pkg" / "tee_attest.wasm"
 VECTORS = ROOT / "spec" / "vectors" / "universal"
 
 # Each file and the least number of vectors it must hold, so an emptied file cannot pass.
-VECTOR_FILES = {"snp.json": 74, "nitro.json": 58, "tdx.json": 31, "bindings.json": 39, "providers.json": 42}
+VECTOR_FILES = {"snp.json": 74, "nitro.json": 58, "tdx.json": 31, "bindings.json": 39, "providers.json": 42, "workload.json": 106}
 ERROR_RESULTS = ("evidence_malformed", "unsupported_request", "verifier_unavailable")
 
 # A key that is not there. JSON null is a value and must not be taken for it.
@@ -81,9 +81,11 @@ def disagreements(vector, answer):
         if expect.get("checks") is not None:
             checks = at(answer, "checks")
             differ("checks", [[c["name"], outcome(c)] for c in ([] if checks is MISSING else checks)], expect["checks"])
-        for key in ("hardware", "binding", "trust_anchors"):
+        for key in ("hardware", "binding", "trust_anchors", "workload_digest"):
             if key in expect:
                 differ(key, at(answer, key), expect[key])
+        if at(answer, "ok") is not True:
+            differ("workload_digest of a verdict that is not ok", at(answer, "workload_digest"), MISSING)
         for key, value in (expect.get("facts") or {}).items():
             differ(f"facts.{key}", at(answer, "facts", key), value)
         for key, value in (expect.get("measurements") or {}).items():
@@ -188,6 +190,14 @@ def test_the_harness_reports_a_wrong_expectation(engine):
     tampered = vector_named("nitro.json", "real-nitro-tampered-payload")
     tampered["expect"]["checks"] = [["quote", "pass"]]
     assert any(w.startswith("checks:") for w in disagreements(tampered, engine.call("verify", input_of(tampered))))
+
+
+def test_the_harness_reports_a_workload_digest_in_a_verdict_that_is_not_ok(engine):
+    vector = vector_named("workload.json", "browser-tee-tampered-layer")
+    answer = engine.call("verify", input_of(vector))
+    assert disagreements(vector, answer) == []
+    for exposed in ("ab" * 32, "", None):
+        assert any(w.startswith("workload_digest of a verdict that is not ok:") for w in disagreements(vector, {**answer, "workload_digest": exposed}))
 
 
 def test_the_harness_tells_json_values_apart(engine):
@@ -312,6 +322,20 @@ def test_an_answer_that_is_not_a_verdict_is_an_error(answer):
         UniversalEngine(answering(answer)).verify(REQUEST)
 
 
+def test_a_workload_digest_that_is_not_a_digest_is_an_error():
+    good = "0a" * 32
+
+    def compute(answer):
+        return UniversalEngine(answering(json.dumps(answer).encode())).compute_workload_digest({})
+
+    assert compute({"value": good}) == good
+    for value in ("", None, 7, [good], good[1:], good + "0", good.upper(), "0x" + good, good + "\n", "zz" * 32):
+        with pytest.raises(UniversalEngineError, match="workload_digest is not a digest"):
+            compute({"value": value})
+    with pytest.raises(UniversalEngineError, match="workload_digest is not a digest"):
+        compute({})
+
+
 def test_an_answer_the_host_cannot_read_is_an_error():
     nowhere = UniversalEngine(engine_shaped("i64.const 5"))
     with pytest.raises(UniversalEngineError, match="no answer"):
@@ -400,6 +424,13 @@ def test_the_exporter_helper_matches_openssls_values(engine):
     assert engine.tls13_exporter(hash="sha384", exporter_master_secret=vector["input"]["exporter_master_secret"]) == vector["expect"]["value"]["value"]
     with pytest.raises(UniversalEngineError, match="sha256 or sha384"):
         engine.tls13_exporter(hash="md5", exporter_master_secret=vector["input"]["exporter_master_secret"])
+
+
+def test_the_workload_digest_helper_matches_the_vectors(engine):
+    vector = vector_named("workload.json", "digest-fixed-value")
+    assert engine.compute_workload_digest(vector["input"]["manifest"]) == vector["expect"]["value"]["value"]
+    with pytest.raises(UniversalEngineError, match="layers"):
+        engine.compute_workload_digest({**vector["input"]["manifest"], "layers": []})
 
 
 def test_the_module_is_found_by_argument_then_environment_then_checkout(monkeypatch, tmp_path):

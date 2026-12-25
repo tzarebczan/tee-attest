@@ -4,9 +4,9 @@
 // WebAssembly) implements, held to the same vectors. It runs in Node and in a browser, never
 // touches the network, and reads the time only as the default of `host.now`.
 
-import { ENGINE, callText, exporterCallJson, providersCall, version as engineVersion } from "./engine.ts";
+import { ENGINE, callText, exporterCallJson, providersCall, version as engineVersion, workloadDigestCallJson } from "./engine.ts";
 import { CHANNEL_BINDING_LABEL, CHANNEL_BINDING_LENGTH } from "./exporter.ts";
-import type { ErrorInfo, Hex, Host, Inspection, ProviderInfo, Request, Verdict, VersionInfo } from "./types.ts";
+import type { ErrorInfo, Hex, Host, Inspection, ProviderInfo, Request, Verdict, VersionInfo, WorkloadManifest } from "./types.ts";
 
 export type * from "./types.ts";
 export { CHANNEL_BINDING_LABEL, CHANNEL_BINDING_LENGTH, ENGINE };
@@ -77,7 +77,7 @@ const requestOf = (input: unknown): unknown => (typeof input === "object" && inp
 
 /**
  * One call of the JSON interface (UNIVERSAL §10): `op` is `verify`, `inspect`, `providers`,
- * `tls13_exporter` or `version`. The input is read as its JSON text, exactly as the Rust
+ * `tls13_exporter`, `workload_digest` or `version`. The input is read as its JSON text, exactly as the Rust
  * engine reads it. Never throws for a bad request: that is an error in the answer.
  */
 export async function call(op: string, input?: unknown): Promise<unknown> {
@@ -120,6 +120,18 @@ export function providers(host?: Host): ProviderInfo[] {
 export function tls13Exporter(args: { hash: "sha256" | "sha384"; exporterMasterSecret: Hex; label?: string; context?: Hex; length?: number }): Hex {
   const { hash, exporterMasterSecret, label = CHANNEL_BINDING_LABEL, context = "", length = CHANNEL_BINDING_LENGTH } = args;
   const answer = exporterCallJson(JSON.stringify({ hash, exporter_master_secret: exporterMasterSecret, label, context, length }) ?? "");
+  if ("error" in answer) throw new EngineError(answer.error.message);
+  return answer.value;
+}
+
+/**
+ * The digest of a `workload/v1` manifest (UNIVERSAL §8.3): what a guest binds into its evidence
+ * and a caller pins as `expect.workload_digest`. Throws EngineError for a malformed manifest.
+ */
+export function computeWorkloadDigest(manifest: WorkloadManifest): string {
+  const lossy = lossyAt(manifest, "manifest");
+  if (lossy !== undefined) throw new EngineError(`${lossy} is undefined or not a finite number`);
+  const answer = workloadDigestCallJson(JSON.stringify({ manifest }));
   if ("error" in answer) throw new EngineError(answer.error.message);
   return answer.value;
 }

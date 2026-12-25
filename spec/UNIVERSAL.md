@@ -30,10 +30,10 @@ Layer 4  Surfaces      Rust crate · WebAssembly (browser, edge, server) with a 
                        JavaScript · HTTP router with a collateral cache and signed receipts ·
                        MCP server for agents                                         (§10)
 Layer 3  Providers     near · venice · phala-dstack · gcp-cvm · aws-nitro · tank · sandbox ·
-                       custom · providers a host registers             one file each  (§9)
+                       browser-tee · custom · providers a host registers  one file each (§9)
 Layer 2  Bindings      report-data rules · TLS exporter channel binding · nonce · key ·
                        policy (debug, TCB, guest policy, measurements) · dstack RTMR3
-                       replay and compose hash                                      (§5–§8)
+                       replay and compose hash · workload digest                    (§5–§8)
 Layer 1  Hardware      Intel TDX (DCAP v4/v5) · AMD SEV-SNP (VCEK/VLEK → ASK → ARK) ·
                        AWS Nitro (COSE_Sign1 → Nitro root)        one trait, one file each (§4)
 ```
@@ -47,7 +47,7 @@ That is what keeps a new provider from weakening anything.
 |---|---|---|
 | 1 | `rust/core/src/hardware/{tdx,snp,nitro}.rs` | TDX, SEV-SNP, Nitro. NVIDIA GPU and ARM CCA: §4.6, §4.7 |
 | 2 | `rust/core/src/bindings/`, `engine.rs`, `model.rs` | all of §5–§8 except OCI/EROFS image digests (§8.2) |
-| 3 | `rust/core/src/providers/*.rs` | eight adapters and host registration |
+| 3 | `rust/core/src/providers/*.rs` | nine adapters and host registration |
 | 4 | `rust/`, `wasm/`, `js/src/universal/`, `router/`, `mcp/` | Rust, WASM, JS, router, MCP. Python and Go: §10.8 |
 
 ## 2. The call
@@ -68,13 +68,19 @@ set the time, the trust anchors or the provider registry.
     "user_data": "…hex…",                   // Nitro: the exact user_data (1 to 512 bytes)
     "public_key": "…hex…",                  // the key the caller will encrypt to or talk to
     "tls_exporter": "…hex…",                // 32 bytes, from the caller's own TLS connection (§6)
-    "tls_spki_sha256": "…hex…"              // dstack gateways: the TLS key the caller observed
+    "tls_spki_sha256": "…hex…",             // dstack gateways: the TLS key the caller observed
+    "workload_digest": "…64 lowercase hex…" // the workload that must run (§8.3)
   },
   "policy": { … },                          // §7
   "binding": "channel/v1",                  // the report-data rule, where the adapter offers a choice (§5)
   "collateral": { "tdx": { … }, "snp_certs": ["-----BEGIN CERTIFICATE-----…"] }   // §4.4
 }
 ```
+
+This lists every field, not one request that would pass. Which `expect` fields a request may
+carry depends on its binding (§5), and one the binding does not read is `unsupported_request`:
+`channel/v1` reads `tls_exporter` and `nonce`, and `workload_digest` needs
+`workload/v1` or a rule that names it (§8.3).
 
 Every object is closed: an unknown field anywhere in the request is `unsupported_request`.
 A misspelt policy field must not silently become no policy, and `"verified": true` has nowhere
@@ -113,6 +119,7 @@ take the host from their own configuration and refuse a request that tries to ca
 |---|---|
 | `inspect` | Read evidence **without verifying it** and list the collateral a verification needs. The answer says `"verified": false`. |
 | `providers` | The registry: built-in adapters, then the host's. |
+| `workload_digest` | The digest of a `workload/v1` manifest: `{ "manifest": … }` → `{ "value": "…" }` (§8.3). |
 | `tls13_exporter` | The RFC 8446 §7.5 exporter from an exporter master secret, for runtimes whose TLS stack exposes the secret but not the exporter (§6). |
 | `version` | Engine name and version, the hardware kinds, the pinned roots. |
 
@@ -121,7 +128,7 @@ take the host from their own configuration and refuse a request that tries to ca
 ```jsonc
 {
   "ok": false,                              // true only when every check that is not optional passed
-  "result": "attestation_rejected",         // ok | attestation_rejected | measurements_changed | an error code
+  "result": "attestation_rejected",         // ok | attestation_rejected | measurements_changed | workload_digest_* | an error code
   "provider": "aws-nitro",
   "hardware": "nitro",                      // tdx | sev-snp | nitro
   "binding": "fields",
@@ -132,6 +139,7 @@ take the host from their own configuration and refuse a request that tries to ca
   ],
   "facts": { … },                           // what the verified evidence says (per hardware, §4)
   "measurements": { "pcr0": "…", … },       // the values a measurement policy can name (§7.2)
+  "workload_digest": "…",                   // only when ok, and only when a workload was checked (§8.3)
   "error": { "code": "verifier_unavailable", "message": "…", "needs": [ … ] },   // only for error results
   "engine": { "name": "tee-attest-core", "version": "0.1.0" }
 }
@@ -155,6 +163,7 @@ for people; programs read `name`, `ok`, `optional`.
 | `channel-binding` | binding | the evidence commits to `expect.tls_exporter` (§6) | no |
 | `signer-binding`, `key-binding`, `tls-observed` | dstack signer binding | SPEC §5.4–§5.7 | no |
 | `key-binding` | `fields`, rules | the evidence commits to `expect.public_key` | no |
+| `workload` | a binding that commits to a workload digest | the evidence is bound to the digest it names, and that is the pinned one (§8.3) | no |
 | `freshness` | Nitro with `max_age_seconds` | the document is not older than allowed and not dated more than 60 s ahead. For other hardware `max_age_seconds` is refused: a quote or report has no timestamp | no |
 | `rtmr3`, `compose` | dstack workloads | the event log replays to the quote's RTMR3; the compose hash event matches the app compose (§8.1) | yes |
 | `gpu` | near, venice model enclaves | never in this engine (§4.7): it fails unless listed optional | yes |
@@ -175,6 +184,8 @@ evidence is worth reporting, and `facts` stays empty.
 |---|---|
 | `ok` | no check failed, or only optional ones |
 | `measurements_changed` | only `measurements` failed: genuine hardware, software the policy does not accept |
+| `workload_digest_missing` | only `workload` failed: no digest was pinned, or the evidence names none (§8.3) |
+| `workload_digest_mismatch` | only `workload` failed: the manifest, the pinned digest and the one the evidence names are not all the same (§8.3) |
 | `attestation_rejected` | anything else failed |
 | `evidence_malformed` | the evidence cannot be read as what it claims to be |
 | `unsupported_request` | the request asks for something that is not offered, or is not well formed |
@@ -362,6 +373,7 @@ rule that says what those bytes must be.
 | `raw` | TDX, SEV-SNP | report data = `expect.report_data`, zero padded on the right to 64 bytes | `report-data` |
 | `fields` | Nitro | the document's `nonce`, `public_key`, `user_data` equal the expected ones that were given | `nonce`, `key-binding`, `report-data` |
 | `channel/v1` | all | §6 | `channel-binding`, `nonce` |
+| `workload/v1` | all | §8.3: the channel, the nonce, a 32-byte key and a workload digest | `channel-binding`, `nonce`, `key-binding`, `workload` |
 | a rule as data | all | `hash(parts…)`: see below | one per expectation used |
 | `dstack-signer` | TDX | SPEC §5.4–§5.7: `sha256(signing address ‖ TLS key) ‖ nonce`. Fixed for `near` and `venice` | `nonce`, `signer-binding`, `tls-observed`, `key-binding` |
 
@@ -375,14 +387,15 @@ A rule given as data is how a provider's own convention is expressed without cod
 The parts are concatenated and hashed. On TDX and SEV-SNP the value is zero padded to 64 bytes
 and compared with the report data; on Nitro it is compared with `user_data`, unpadded. A rule
 has 1 to 8 parts and must use at least one of `nonce`, `tls_exporter`, `public_key`: a rule of
-constants would accept any evidence that carries them.
+constants would accept any evidence that carries them. A part may also name `workload_digest`
+(32 bytes, §8.3). It says what runs and not who asked, so it does not count as one of those.
 
 `bytes` fixes the length of an expected value; a request whose value has another length is
 `unsupported_request`. **A rule may leave the length of only one `nonce` or `public_key` part
 open.** The parts are joined without separators, so with two open lengths the pairs
 (nonce ‖ X, key) and (nonce, X ‖ key) give the same hash input, and one report would pass
 for two different keys. A constant between them does not help: the values may contain it.
-`tls_exporter` is always 32 bytes.
+`tls_exporter` and `workload_digest` are always 32 bytes.
 
 Four rules protect the caller from a binding that looks stronger than it is:
 
@@ -451,7 +464,8 @@ differ and `channel-binding` fails, though every hardware check passes.
     "max_vmpl": 0,                             // default: 0 to 3, as the guest may ask
     "allowed_products": ["Genoa"],
     "allowed_signers": ["vcek", "vlek"]
-  }
+  },
+  "workload_manifest": { "schema": "workload/v1", … }   // the layers the workload is made of (§8.3)
 }
 ```
 
@@ -466,7 +480,7 @@ A limit that cannot be judged is never ignored:
 
 ### 7.1 What cannot be turned off
 
-`quote`, `no-debug`, `guest-policy`, every binding check, `freshness` and `measurements`
+`quote`, `no-debug`, `guest-policy`, every binding check, `workload`, `freshness` and `measurements`
 cannot be optional. Listing one is `unsupported_request`.
 
 AMD publishes no TCB status. Without `snp.min_tcb` the `tcb` check passes and its detail says
@@ -545,6 +559,105 @@ its dm-verity root hash) so that a policy could name the artefact instead of the
 That needs a per-platform, reproducible measurement calculator and belongs in a build tool
 that emits allow rules, not in the verifier.
 
+### 8.3 Content-addressed workloads (`workload/v1`)
+
+A slim base image and the layers loaded over it can be named by their content, without a
+package manager in the guest and without a new measurement for every composition.
+
+**The manifest.** `policy.workload_manifest`, a closed object:
+
+```jsonc
+{
+  "schema": "workload/v1",
+  "baseDigest": "…",                                   // SHA-256 of the base
+  "layers": [                                          // 1 to 128, lowest first
+    { "name": "browser-runtime", "sha256": "…", "bytes": 1048576 }   // bytes may be left out
+  ],
+  "profileDigest": "…"                                 // may be left out
+}
+```
+
+Every digest is exactly 64 lowercase hex characters, with no `0x` and no `sha256:`. A name is 1
+to 128 of `A-Z a-z 0-9 . _ / @ : + -` and no two layers share one. `bytes` is a whole number
+from 0 to 2^53 − 1. Anything else is `unsupported_request`.
+
+**The digest.** SHA-256 over the manifest's RFC 8785 (JCS) form: keys sorted, no whitespace,
+fields that were left out not written.
+
+```
+{"baseDigest":"…","layers":[{"bytes":1048576,"name":"browser-runtime","sha256":"…"}],"profileDigest":"…","schema":"workload/v1"}
+```
+
+The operation `workload_digest` computes it. Each surface has a helper for it, which gives the
+64 characters or fails, a malformed manifest included:
+
+| Surface | Helper |
+|---|---|
+| Rust | `tee_attest_core::compute_workload_digest(&WorkloadManifest) -> Result<String, VerifyError>` |
+| JavaScript | `computeWorkloadDigest(manifest): string` from `@tzarebczan/tee-attest/universal`; throws `EngineError` |
+| WebAssembly | `engine.computeWorkloadDigest(manifest): string` on an `Engine`; throws `EngineError` |
+| Python | `UniversalEngine.compute_workload_digest(manifest) -> str`; raises `UniversalEngineError` |
+| Go | `(*universal.Engine).ComputeWorkloadDigest(ctx, manifest) (string, error)` |
+
+Python and Go also refuse an engine answer that is not 64 lowercase hex characters. The engine
+hashes the manifest, not the layers: whoever builds or mounts a layer checks its bytes.
+
+**The binding.** The guest commits to the digest in its evidence (the report data; on Nitro,
+`user_data`), as browser-tee guests do:
+
+```
+SHA-512("browser-tee/workload/v1" ‖ 0x00 ‖ tls_exporter ‖ nonce ‖ public_key ‖ workload_digest)
+```
+
+`public_key` is the session's 32-byte X25519 or Ed25519 key. Every adapter that takes canonical
+evidence, and `aws-nitro` and `phala-dstack`, offers this rule; `browser-tee` offers no other. A
+provider with its own convention names `workload_digest` in a rule (§5). To this rule the digest
+is 32 opaque bytes: a container image digest can stand there as well as a manifest's.
+
+**The check.** Three values must be one: the digest the caller pins (`expect.workload_digest`),
+the manifest's, and the one the guest says it runs (`evidence.workload_digest`). The caller gives
+one or both of the first two. The hash is computed over the guest's value, so the binding checks
+say whether the evidence commits to what the guest named, and `workload` whether that is what was
+pinned:
+
+| | `workload` | Result when nothing else failed |
+|---|---|---|
+| neither a digest nor a manifest was given | fails | `workload_digest_missing` |
+| the evidence names no digest | fails | `workload_digest_missing` |
+| the manifest's digest is not the pinned one | fails | `workload_digest_mismatch` |
+| the evidence names another digest | fails | `workload_digest_mismatch` |
+| the evidence is not bound to the digest it names | fails, with the binding checks | `attestation_rejected` |
+
+`verdict.workload_digest` is set only when the verdict is ok. A digest or a manifest under a
+binding that does not read it is `unsupported_request`. A manifest never makes up for hardware
+evidence: when `quote` fails it is the only check.
+
+**The digest is the guest's word.** The guest's software computes the report data, so a foreign
+guest on genuine hardware can write any digest. It means something only in a guest that is
+itself pinned. As in §7.2, a request that checks a workload is therefore
+`unsupported_request` under `"any"`, and every `allow` rule must pin a guest:
+
+| Hardware | A rule pins a guest when it names |
+|---|---|
+| TDX | all of `mr_td`, `rtmr0`, `rtmr1` and `rtmr2` |
+| SEV-SNP | one of `measurement`, `id_key_digest`, `author_key_digest` |
+| Nitro | one of `pcr0`, `pcr8` |
+
+A value of all zero does not count. It is what the hardware reports for something that is not
+there: `id_key_digest` without an ID block, `pcr8` of an image nobody signed, `pcr0` of a
+debug-mode enclave. Every guest without that thing has it. Beside a value that does count it is
+allowed.
+
+At least one rule must pin a guest of the hardware the evidence is for. Rules for other hardware
+may stand beside it, so that one policy serves several clouds: each names a measurement this
+hardware does not have and so never matches here (§7.2). A policy with only such rules is
+`unsupported_request`.
+
+**And it is worth what those measurements cover.** If they do not reach the filesystem the
+layers are loaded from (dm-verity, with the root hash in the measured command line), whoever can
+change that disk keeps the measurements and claims any digest. On Google Cloud the SEV-SNP launch
+measurement covers the firmware only. The engine cannot see this: it is a property of the image.
+
 ## 9. Layer 3: provider adapters
 
 An adapter is one file with one job: read a provider's evidence into a bundle. It declares
@@ -564,12 +677,13 @@ pub trait ProviderAdapter {
 |---|---|---|---|---|
 | `near` | TDX | `{ role: "gateway" \| "model", report }`: one enclave's report as NEAR AI returns it | `dstack-signer` | supported |
 | `venice` | TDX | `{ role: "model", report }` | `dstack-signer` | supported |
-| `phala-dstack` | TDX | `{ quote, event_log, app_compose }` as the dstack guest agent returns them | `raw`, `channel/v1`, rule | preview |
-| `gcp-cvm` | TDX, SEV-SNP | canonical | `raw`, `channel/v1`, rule | preview |
-| `aws-nitro` | Nitro | `{ document }` | `fields`, `channel/v1`, rule | supported |
-| `tank` | TDX, SEV-SNP | canonical | `raw`, `channel/v1`, rule | preview |
-| `sandbox` | TDX, SEV-SNP, Nitro | canonical, fetched over the TLS connection being bound | `channel/v1`, rule | preview |
-| `custom` | TDX, SEV-SNP, Nitro | canonical | `raw` (Nitro: `fields`), `channel/v1`, rule | supported |
+| `phala-dstack` | TDX | `{ quote, event_log, app_compose }` as the dstack guest agent returns them | `raw`, `channel/v1`, `workload/v1`, rule | preview |
+| `gcp-cvm` | TDX, SEV-SNP | canonical | `raw`, `channel/v1`, `workload/v1`, rule | preview |
+| `aws-nitro` | Nitro | `{ document }` | `fields`, `channel/v1`, `workload/v1`, rule | supported |
+| `tank` | TDX, SEV-SNP | canonical | `raw`, `channel/v1`, `workload/v1`, rule | preview |
+| `sandbox` | TDX, SEV-SNP, Nitro | canonical, fetched over the TLS connection being bound | `channel/v1`, `workload/v1`, rule | preview |
+| `browser-tee` | TDX, SEV-SNP, Nitro | canonical, with `workload_digest` | `workload/v1` | preview |
+| `custom` | TDX, SEV-SNP, Nitro | canonical | `raw` (Nitro: `fields`), `channel/v1`, `workload/v1`, rule | supported |
 
 "Supported" means genuine evidence of that provider or hardware is in the shared vectors and
 verifies against the production pins. "Preview" means the adapter is built and tested with
@@ -583,6 +697,7 @@ each adapter, listed by `providers` and in [PROVIDERS.md](PROVIDERS.md), say exa
 { "snp":   { "report": "…", "certs": ["…"], "cert_table": "…", "product": "Milan" } }
 { "nitro": { "document": "…" } }
 // with tdx only: "event_log": […], "app_compose": "…"   → a dstack workload (§8.1)
+// with any: "workload_digest": "…"   → the workload the guest says it runs (§8.3)
 ```
 
 Evidence with two kinds, or with a field this shape does not have, is `evidence_malformed`.
@@ -714,7 +829,7 @@ or a trust anchor. The router has no authentication or request rate limit of its
 ### 10.6 Signed receipts
 
 On request the router signs its verdict: a compact JWS (EdDSA, Ed25519) over the result, the
-check outcomes, the measurements, the expected values and hashes of the evidence and request.
+check outcomes, the measurements, the verified workload digest (`null` when none was), the expected values and hashes of the evidence and request.
 A receipt is the **router's** statement. Relying on one means trusting whoever runs that
 router and holds its key; to trust nobody, verify locally. A receipt for a rejected verdict is
 signed too, and says `ok: false`.
@@ -727,6 +842,7 @@ an agent can check an enclave, sandbox or endpoint before it sends secrets.
 | Tool | Does |
 |---|---|
 | `verify_enclave` | the universal request (§2.1), with collateral fetched as needed |
+| `verify_attestation` | the same with its fields at the top level and `expected_workload_digest` and `workload_manifest` beside them; with either, `workload/v1` is the default binding (§8.3) |
 | `verify_quote` | raw hardware evidence of one kind, through `custom` |
 | `verify_provider` | a live check of a provider with a public attestation API (`near`, `venice`) |
 | `list_providers` | the registry, with each provider's evidence shape and known gaps |
@@ -783,7 +899,9 @@ Not checked, written down rather than hidden:
   (thousands of extra certificates or log events cost seconds). A surface that takes requests
   from strangers must cap the body; the router does (§10.5).
 - **NVIDIA GPU evidence** is outside the pure engine (§4.7).
-- **Google Cloud, Phala Cloud, Tank and sandbox evidence** in the vectors is genuine evidence
+- **What a workload digest rests on.** The engine checks that the guest is pinned, not that the
+  pinned measurements cover the disk its layers come from (§8.3).
+- **Google Cloud, Phala Cloud, Tank, sandbox and browser-tee evidence** in the vectors is genuine evidence
   of the same hardware formats recorded elsewhere, or synthetic. None was captured on those
   platforms yet.
 - **Nitro freshness** is judged only when the policy sets `max_age_seconds`; the certificate
@@ -794,11 +912,11 @@ Not checked, written down rather than hidden:
 ## 12. Conformance: the shared vectors
 
 `spec/vectors/universal/` holds one file per area: `snp.json`, `nitro.json`, `tdx.json`,
-`bindings.json`, `providers.json`. A vector is one engine call and the answer the spec demands:
+`bindings.json`, `providers.json`, `workload.json`. A vector is one engine call and the answer the spec demands:
 
 ```jsonc
 { "name": "real-milan-tampered-measurement", "description": "One bit of the launch measurement changed after signing.",
-  "op": "verify",                           // default; or inspect | providers | tls13_exporter
+  "op": "verify",                           // default; or inspect | providers | tls13_exporter | workload_digest
   "request": { … }, "host": { "now": 1798070400 },
   "expect": { "result": "attestation_rejected",
               "checks": [["quote", "fail"]],          // every check, in order: pass | fail | optional
@@ -820,8 +938,8 @@ Not checked, written down rather than hidden:
   shown, which no genuine quote at hand carries.
 - Tampered and malformed cases are derived from both kinds.
 
-248 vectors: `snp.json` 76, `nitro.json` 58, `tdx.json` 31, `bindings.json` 39,
-`providers.json` 44. 192 of them demand an answer other than `ok`.
+354 vectors: `snp.json` 76, `nitro.json` 58, `tdx.json` 31, `bindings.json` 39,
+`providers.json` 44, `workload.json` 106. 278 of them demand an answer other than `ok`.
 
 Expectations are written by hand in `js/e2e/universal-vectors.ts` and the generator refuses to
 write a file when the engine disagrees with one. Every implementation runs every vector:

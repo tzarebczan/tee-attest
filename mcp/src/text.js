@@ -38,6 +38,7 @@ const FAILED = {
   "signer-binding": "the key that signs replies is not bound in the evidence",
   "key-binding": "the public key is not the one the evidence commits to",
   "tls-observed": "the TLS key the caller saw is not the one the enclave attested",
+  workload: "the workload is not the pinned one, or the evidence is not bound to it",
   freshness: "the evidence is too old or dated in the future",
   rtmr3: "the event log does not match what the hardware measured",
   compose: "the application definition does not match what the hardware measured",
@@ -109,7 +110,9 @@ export function adviseVerdict({ verdict, collateral, request, fetches = true }) 
     nextStep =
       verdict.result === "measurements_changed"
         ? "The hardware is genuine but runs software the policy does not accept. Do not add the new measurements to the policy yourself: a person who can review that software decides."
-        : "Treat this endpoint as untrusted. If the evidence may be stale, fetch new evidence with a new nonce of your own and verify again.";
+        : verdict.result === "workload_digest_missing" || verdict.result === "workload_digest_mismatch"
+          ? "Genuine hardware, but not shown to run the pinned workload. Do not replace the expected digest or the manifest with what the endpoint reports: a person who can review that workload decides. If evidence.workload_digest was left out, pass the digest the endpoint answered with."
+          : "Treat this endpoint as untrusted. If the evidence may be stale, fetch new evidence with a new nonce of your own and verify again.";
   } else if (!safe) {
     summary = `${NOT_VERIFIED}. ${what}: every check passed, but under custom trust anchors that this server's operator set in place of the hardware vendor's roots. That is a result for tests or a private PKI and proves nothing about a vendor's hardware.`;
     nextStep = "Verify against a server that runs with the vendors' production roots before sending secrets.";
@@ -121,6 +124,7 @@ export function adviseVerdict({ verdict, collateral, request, fetches = true }) 
   if (verified) {
     if (request?.policy?.measurements === "any") caveats.push("The policy accepts any software (measurements \"any\"): this shows genuine, non-debug hardware bound to the expected values, not which software runs on it.");
     for (const check of waived) caveats.push(`The ${clean(check.name, 40)} check failed and the policy lists it as optional: ${FAILED[check.name] ?? "it failed"}. Detail: ${clean(check.detail)}`);
+    if (verdict.workload_digest !== undefined) caveats.push("The guest itself writes the workload digest into its evidence: it is worth what the pinned measurements cover. If they do not cover the disk the workload is loaded from, whoever controls that disk can claim any digest.");
     caveats.push("The binding is worth what the expected values are worth: a nonce you did not make for this check, or a TLS exporter that is not your own connection's, shows nothing about freshness.");
     if (safe) caveats.push("Send secrets only over the channel or to the key this evidence is bound to.");
   }
@@ -132,6 +136,7 @@ export function adviseVerdict({ verdict, collateral, request, fetches = true }) 
       .slice(0, 12);
     if (shown.length > 0) lines.push("Measurements:", ...shown.map(([name, value]) => `- ${name}: ${value}`));
   }
+  if (safe && /^[0-9a-f]{64}$/.test(verdict.workload_digest ?? "")) lines.push(`Workload digest: ${verdict.workload_digest}`);
   if (collateral === "fetched" || collateral === "cache") lines.push(`Vendor collateral: ${collateral === "fetched" ? "fetched from the vendor during this call" : "from this server's cache"}.`);
   if (nextStep) lines.push(`What to do next: ${nextStep}`);
   lines.push(`safe_to_send_secrets: ${safe}`);

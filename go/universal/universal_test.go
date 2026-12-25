@@ -470,3 +470,28 @@ func TestAClosedEngineAnswersNothing(t *testing.T) {
 	}
 	wantNoAnswer(t, e, "the engine is closed")
 }
+
+func TestAWorkloadDigestThatIsNotADigestIsAnError(t *testing.T) {
+	compute := func(value string) (string, error) {
+		return load(t, answering(`{"value":`+value+`}`)).ComputeWorkloadDigest(context.Background(), map[string]any{})
+	}
+	good := strings.Repeat("0a", 32)
+	if digest, err := compute(strconv.Quote(good)); err != nil || digest != good {
+		t.Fatalf("a digest: %q, %v", digest, err)
+	}
+	for _, value := range []string{
+		`""`, `null`, `7`, `["` + good + `"]`,
+		`"` + good[1:] + `"`, `"` + good + `0"`, `"` + strings.ToUpper(good) + `"`, `"0x` + good + `"`, `"` + good + `\n"`, `"` + strings.Repeat("zz", 32) + `"`,
+	} {
+		t.Run(value, func(t *testing.T) {
+			digest, err := compute(value)
+			if digest != "" {
+				t.Errorf("a digest: %q", digest)
+			}
+			wantFailure(t, err, "workload_digest")
+		})
+	}
+	if digest, err := load(t, answering(`{}`)).ComputeWorkloadDigest(context.Background(), map[string]any{}); err == nil {
+		t.Errorf("an answer without a value gave %q", digest)
+	}
+}

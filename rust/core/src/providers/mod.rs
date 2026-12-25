@@ -11,6 +11,7 @@
 //! [`crate::engine::verify_with_adapter`].
 
 pub mod aws_nitro;
+pub mod browser_tee;
 pub mod custom;
 pub mod dstack_report;
 pub mod gcp_cvm;
@@ -48,6 +49,9 @@ pub struct Bundle {
     /// engine cannot reach NVIDIA's service, so the check fails here unless the policy makes
     /// it optional; a host with network access judges it (SPEC §4).
     pub gpu: Option<bool>,
+    /// The workload digest the guest says it runs, as `evidence.workload_digest`. A claim: it
+    /// counts only when the binding commits to it and it is the pinned one.
+    pub workload_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,7 +77,7 @@ pub trait ProviderAdapter: Sync {
     fn bundle(&self, request: &Request) -> Result<Bundle, VerifyError>;
 }
 
-pub static BUILTIN: [&dyn ProviderAdapter; 8] = [
+pub static BUILTIN: [&dyn ProviderAdapter; 9] = [
     &near::Near,
     &venice::Venice,
     &phala_dstack::PhalaDstack,
@@ -81,6 +85,7 @@ pub static BUILTIN: [&dyn ProviderAdapter; 8] = [
     &aws_nitro::AwsNitro,
     &tank::Tank,
     &sandbox::Sandbox,
+    &browser_tee::BrowserTee,
     &custom::Custom,
 ];
 
@@ -127,7 +132,7 @@ pub fn validate_host(host: &Host) -> Result<(), VerifyError> {
         if descriptor.dstack && descriptor.hardware.iter().any(|h| h != "tdx") {
             return Err(VerifyError::unsupported(format!("provider {id:?}: a dstack workload needs TDX only")));
         }
-        let binding = Binding::resolve(Some(&descriptor.binding), &["raw", "fields", "channel/v1", "rule"], id)?;
+        let binding = Binding::resolve(Some(&descriptor.binding), &custom::OFFERED, id)?;
         for hardware in &descriptor.hardware {
             binding.validate_hardware(hardware)?;
         }
@@ -222,13 +227,39 @@ struct CanonicalEvidence {
     event_log: Option<Value>,
     #[serde(default)]
     app_compose: Option<String>,
+    #[serde(default)]
+    workload_digest: Option<String>,
+}
+
+/// Canonical evidence, read.
+pub struct Canonical {
+    pub hardware: HardwareEvidence,
+    pub dstack: Option<DstackWorkload>,
+    pub workload_digest: Option<String>,
+}
+
+impl Canonical {
+    pub fn bundle(self, binding: Binding) -> Bundle {
+        Bundle { hardware: self.hardware, binding, dstack: self.dstack, gpu: None, workload_digest: self.workload_digest }
+    }
+}
+
+/// The digest a guest says it runs. One that is not a digest is malformed evidence.
+pub(crate) fn claimed_digest(claim: Option<String>, provider: &str) -> Result<Option<String>, VerifyError> {
+    match claim {
+        Some(digest) if !crate::workload::is_digest(&digest) => {
+            Err(VerifyError::malformed(format!("{provider}: workload_digest is not 64 lowercase hex characters")))
+        }
+        other => Ok(other),
+    }
 }
 
 const MAX_EVIDENCE: usize = 64 * 1024;
 
 /// Read the canonical evidence object (UNIVERSAL §3.2): exactly one of `tdx`, `snp`, `nitro`,
-/// and for TDX optionally a dstack `event_log` and `app_compose`.
-pub fn canonical(evidence: &Value, allowed: &[String], provider: &str) -> Result<(HardwareEvidence, Option<DstackWorkload>), VerifyError> {
+/// for TDX optionally a dstack `event_log` and `app_compose`, and optionally the
+/// `workload_digest` the guest says it runs.
+pub fn canonical(evidence: &Value, allowed: &[String], provider: &str) -> Result<Canonical, VerifyError> {
     let parsed: CanonicalEvidence = serde_json::from_value(evidence.clone())
         .map_err(|e| VerifyError::malformed(format!("{provider}: the evidence object is not in the canonical shape: {e}")))?;
     let workload = (parsed.event_log.is_some() || parsed.app_compose.is_some()).then(|| DstackWorkload {
@@ -276,7 +307,7 @@ pub fn canonical(evidence: &Value, allowed: &[String], provider: &str) -> Result
     if workload.is_some() && hardware.kind != "tdx" {
         return Err(VerifyError::unsupported("event_log and app_compose describe a dstack workload, which needs a TDX quote"));
     }
-    Ok((hardware, workload))
+    Ok(Canonical { hardware, dstack: workload, workload_digest: claimed_digest(parsed.workload_digest, provider)? })
 }
 
 pub(crate) fn kinds(list: &[&str]) -> Vec<String> {

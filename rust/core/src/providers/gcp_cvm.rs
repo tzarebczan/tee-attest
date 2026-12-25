@@ -9,7 +9,7 @@ use crate::model::Request;
 
 pub struct GcpCvm;
 
-const OFFERED: [&str; 3] = ["raw", "channel/v1", "rule"];
+const OFFERED: [&str; 4] = ["raw", "channel/v1", "workload/v1", "rule"];
 
 impl ProviderAdapter for GcpCvm {
     fn info(&self) -> ProviderInfo {
@@ -18,7 +18,7 @@ impl ProviderAdapter for GcpCvm {
             title: "Google Cloud Confidential VM".into(),
             status: "preview",
             hardware: kinds(&["tdx", "sev-snp"]),
-            evidence: "{ tdx: { quote } } with configfs-tsm's outblob, or { snp: { report, cert_table } } with outblob and auxblob".into(),
+            evidence: "{ tdx: { quote } } with configfs-tsm's outblob, or { snp: { report, cert_table } } with outblob and auxblob, and workload_digest for the workload/v1 binding".into(),
             bindings: kinds(&OFFERED),
             gaps: vec![
                 "Checked with a genuine AMD Milan report and a genuine TDX quote of the same formats, not with evidence captured on Google Cloud.".into(),
@@ -31,7 +31,7 @@ impl ProviderAdapter for GcpCvm {
     }
 
     fn bundle(&self, request: &Request) -> Result<Bundle, VerifyError> {
-        let (hardware, dstack) = canonical(&request.evidence, &self.info().hardware, "gcp-cvm")?;
-        Ok(Bundle { hardware, binding: Binding::resolve(request.binding.as_ref(), &OFFERED, "gcp-cvm")?, dstack, gpu: None })
+        let evidence = canonical(&request.evidence, &self.info().hardware, "gcp-cvm")?;
+        Ok(evidence.bundle(Binding::resolve(request.binding.as_ref(), &OFFERED, "gcp-cvm")?))
     }
 }

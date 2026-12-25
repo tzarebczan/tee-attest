@@ -27,7 +27,7 @@ export class VerifyError extends Error {
 }
 export const CHECK_NAMES = [
     "quote", "tcb", "no-debug", "guest-policy", "nonce", "report-data", "channel-binding", "signer-binding", "key-binding",
-    "tls-observed", "freshness", "rtmr3", "compose", "gpu", "measurements",
+    "tls-observed", "workload", "freshness", "rtmr3", "compose", "gpu", "measurements",
 ];
 /** The only checks a policy may mark optional (SPEC §5). The others are the trust anchors. */
 export const OPTIONAL_ALLOWED = ["tcb", "rtmr3", "compose", "gpu"];
@@ -157,6 +157,7 @@ const expect = struct({
     public_key: present(string),
     tls_exporter: present(string),
     tls_spki_sha256: present(string),
+    workload_digest: present(string),
 });
 const snpTcb = struct({
     bootloader: withDefault(u8, () => 0),
@@ -192,6 +193,14 @@ const measurementPolicy = (value) => {
 };
 const defaultSnpPolicy = () => ({ allow_migration_agent: false, require_single_socket: false, min_guest_svn: 0 });
 const defaultPolicy = () => ({ allowed_tcb_statuses: ["UpToDate"], optional_checks: [], require_gpu: true, snp: defaultSnpPolicy(), tdx: {} });
+const workloadLayer = struct({ name: required(string), sha256: required(string), bytes: present(u64) });
+export const workloadManifest = struct({
+    schema: required(string),
+    baseDigest: required(string),
+    layers: required(list(workloadLayer)),
+    profileDigest: present(string),
+});
+export const workloadDigestCall = struct({ manifest: required(workloadManifest) });
 const policy = struct({
     allowed_tcb_statuses: withDefault(list(string), () => ["UpToDate"]),
     optional_checks: withDefault(list(checkName), () => []),
@@ -200,6 +209,7 @@ const policy = struct({
     max_age_seconds: present(u64),
     snp: withDefault(snpPolicy, defaultSnpPolicy),
     tdx: withDefault(tdxPolicy, () => ({})),
+    workload_manifest: present(workloadManifest),
 });
 const collateral = struct({
     // A null here is a value: collateral that is not an object, which the TDX verifier refuses.
@@ -268,6 +278,38 @@ const DEPENDENT_MEASUREMENTS = [
         why: "it is set by the host or by whoever signed the ID block, so it identifies a workload only beside the launch measurement or the signing key: add measurement, id_key_digest or author_key_digest to the same rule",
     },
 ];
+/**
+ * What a rule must pin before a workload digest means anything, per hardware kind: `all` of the
+ * names, or `any` one.
+ */
+const GUEST_PINS = [
+    { hardware: "tdx", all: ["mr_td", "rtmr0", "rtmr1", "rtmr2"], any: [] },
+    { hardware: "sev-snp", all: [], any: ["measurement", "id_key_digest", "author_key_digest"] },
+    { hardware: "nitro", all: [], any: ["pcr0", "pcr8"] },
+];
+function pinsGuest({ all, any }, rule) {
+    // All zero is what the hardware reports for something that is not there (no ID block, no
+    // signing certificate, nothing measured): it is shared by every guest without one.
+    const identifies = (name) => /[^0]/.test((rule.get(name) ?? "").replace(/^0x/, ""));
+    return all.every(identifies) && (any.length === 0 || any.some(identifies));
+}
+/**
+ * Refuse a measurement policy under which a workload digest would be the guest's word only: the
+ * guest writes the digest itself. With no policy at all the `measurements` check fails.
+ *
+ * Every rule must pin a guest, and at least one a guest of this `hardware`. A rule for other
+ * hardware may stand beside it (one policy for several clouds): it names a measurement this
+ * hardware does not have, so it never matches here.
+ */
+export function requirePinnedGuest({ measurements }, hardware) {
+    if (measurements === undefined)
+        return;
+    if (measurements !== "any" &&
+        measurements.allow.every((rule) => GUEST_PINS.some((pin) => pinsGuest(pin, rule))) &&
+        measurements.allow.some((rule) => GUEST_PINS.some((pin) => pin.hardware === hardware && pinsGuest(pin, rule))))
+        return;
+    throw VerifyError.unsupported("a workload digest is written by the guest, so it identifies a workload only in a guest that is pinned: every measurements.allow rule must name mr_td, rtmr0, rtmr1 and rtmr2 (TDX), measurement, id_key_digest or author_key_digest (SEV-SNP), or pcr0 or pcr8 (Nitro), with values that are not all zero (all zero means absent), and at least one rule must do so for the hardware of this evidence");
+}
 /** Refuse a policy that would let a trust anchor fail, or that cannot mean anything. */
 export function validatePolicy(p) {
     const notOptional = p.optional_checks.find((name) => !OPTIONAL_ALLOWED.includes(name));

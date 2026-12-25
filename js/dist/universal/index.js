@@ -3,7 +3,7 @@
 // A second implementation of the contract the Rust engine (rust/core, also built to
 // WebAssembly) implements, held to the same vectors. It runs in Node and in a browser, never
 // touches the network, and reads the time only as the default of `host.now`.
-import { ENGINE, callText, exporterCallJson, providersCall, version as engineVersion } from "./engine.js";
+import { ENGINE, callText, exporterCallJson, providersCall, version as engineVersion, workloadDigestCallJson } from "./engine.js";
 import { CHANNEL_BINDING_LABEL, CHANNEL_BINDING_LENGTH } from "./exporter.js";
 export { CHANNEL_BINDING_LABEL, CHANNEL_BINDING_LENGTH, ENGINE };
 /** The engine could not answer a call that has no verdict to carry the reason (`providers`, `tls13Exporter`). */
@@ -74,7 +74,7 @@ const refusedVerdict = (request, error) => ({
 const requestOf = (input) => (typeof input === "object" && input !== null && "request" in input ? input.request : null);
 /**
  * One call of the JSON interface (UNIVERSAL §10): `op` is `verify`, `inspect`, `providers`,
- * `tls13_exporter` or `version`. The input is read as its JSON text, exactly as the Rust
+ * `tls13_exporter`, `workload_digest` or `version`. The input is read as its JSON text, exactly as the Rust
  * engine reads it. Never throws for a bad request: that is an error in the answer.
  */
 export async function call(op, input) {
@@ -118,6 +118,19 @@ export function providers(host) {
 export function tls13Exporter(args) {
     const { hash, exporterMasterSecret, label = CHANNEL_BINDING_LABEL, context = "", length = CHANNEL_BINDING_LENGTH } = args;
     const answer = exporterCallJson(JSON.stringify({ hash, exporter_master_secret: exporterMasterSecret, label, context, length }) ?? "");
+    if ("error" in answer)
+        throw new EngineError(answer.error.message);
+    return answer.value;
+}
+/**
+ * The digest of a `workload/v1` manifest (UNIVERSAL §8.3): what a guest binds into its evidence
+ * and a caller pins as `expect.workload_digest`. Throws EngineError for a malformed manifest.
+ */
+export function computeWorkloadDigest(manifest) {
+    const lossy = lossyAt(manifest, "manifest");
+    if (lossy !== undefined)
+        throw new EngineError(`${lossy} is undefined or not a finite number`);
+    const answer = workloadDigestCallJson(JSON.stringify({ manifest }));
     if ("error" in answer)
         throw new EngineError(answer.error.message);
     return answer.value;

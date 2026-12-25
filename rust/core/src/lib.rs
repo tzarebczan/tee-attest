@@ -44,6 +44,7 @@ pub mod hardware;
 pub mod model;
 pub mod providers;
 pub mod trust;
+pub mod workload;
 pub mod x509;
 
 pub use engine::{InspectionReport, call_bytes, call_json, inspect, providers as list_providers, verify, verify_with_adapter};
@@ -51,3 +52,4 @@ pub use error::{ErrorCode, VerifyError};
 pub use model::{Check, CheckName, Expect, MeasurementPolicy, Policy, Request, Verdict};
 pub use providers::{Bundle, ProviderAdapter, ProviderDescriptor, ProviderInfo};
 pub use trust::{CustomAnchors, Host};
+pub use workload::{WorkloadLayer, WorkloadManifest, compute_workload_digest};

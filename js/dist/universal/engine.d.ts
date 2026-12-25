@@ -19,10 +19,15 @@ export declare function exporterCallJson(text: string): {
 } | {
     error: ErrorInfo;
 };
+export declare function workloadDigestCallJson(text: string): {
+    value: string;
+} | {
+    error: ErrorInfo;
+};
 export declare function version(): VersionInfo;
 /**
  * The JSON interface every surface shares (UNIVERSAL §10): `op` is `verify`, `inspect`,
- * `providers`, `tls13_exporter` or `version`, and `text` is the call as JSON text. A call that
+ * `providers`, `tls13_exporter`, `workload_digest` or `version`, and `text` is the call as JSON text. A call that
  * does not parse is an `unsupported_request` error; for `verify` that is a verdict that is not ok.
  */
 export declare function callText(op: string, text: string): Promise<unknown>;

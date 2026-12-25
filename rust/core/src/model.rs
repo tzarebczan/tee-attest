@@ -6,6 +6,7 @@
 //! so a misspelt option is an error and never a silently weaker check.
 
 use crate::error::VerifyError;
+use crate::workload::{WorkloadManifest, compute_workload_digest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -33,6 +34,8 @@ pub enum CheckName {
     KeyBinding,
     #[serde(rename = "tls-observed")]
     TlsObserved,
+    #[serde(rename = "workload")]
+    Workload,
     #[serde(rename = "freshness")]
     Freshness,
     #[serde(rename = "rtmr3")]
@@ -58,6 +61,7 @@ impl CheckName {
             CheckName::SignerBinding => "signer-binding",
             CheckName::KeyBinding => "key-binding",
             CheckName::TlsObserved => "tls-observed",
+            CheckName::Workload => "workload",
             CheckName::Freshness => "freshness",
             CheckName::Rtmr3 => "rtmr3",
             CheckName::Compose => "compose",
@@ -112,6 +116,9 @@ pub struct Expect {
     /// dstack gateways: SHA-256 of the TLS SubjectPublicKeyInfo the caller observed.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub tls_spki_sha256: Option<String>,
+    /// The workload that must run: 64 lowercase hex characters (UNIVERSAL §8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub workload_digest: Option<String>,
 }
 
 /// A report-data rule given as data (UNIVERSAL §5.3).
@@ -132,7 +139,7 @@ pub enum Part {
     Hex {
         hex: String,
     },
-    /// A value of `expect`: `nonce`, `tls_exporter` or `public_key`. `bytes` fixes its length.
+    /// A value of `expect`: `nonce`, `tls_exporter`, `public_key` or `workload_digest`. `bytes` fixes its length.
     /// A rule may leave the length of at most one of `nonce` and `public_key` open: with two
     /// open lengths, moving bytes from the end of one to the start of the other gives the same
     /// hash input, and so one report for two different pairs of values.
@@ -277,6 +284,10 @@ pub struct Policy {
     pub snp: SnpPolicy,
     #[serde(default)]
     pub tdx: TdxPolicy,
+    /// The layers the workload must be made of. Its digest is what `expect.workload_digest`
+    /// pins, or the pin itself when that is left out (UNIVERSAL §8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub workload_manifest: Option<WorkloadManifest>,
 }
 
 impl Default for Policy {
@@ -289,6 +300,7 @@ impl Default for Policy {
             max_age_seconds: None,
             snp: SnpPolicy::default(),
             tdx: TdxPolicy::default(),
+            workload_manifest: None,
         }
     }
 }
@@ -355,9 +367,63 @@ const DEPENDENT_MEASUREMENTS: [Dependent; 2] = [
     },
 ];
 
+/// What a rule must pin before a workload digest means anything, per hardware kind.
+struct GuestPin {
+    hardware: &'static str,
+    all: &'static [&'static str],
+    any: &'static [&'static str],
+}
+
+/// `all` of the names, or `any` one. The guest itself writes the digest into its report data, so
+/// a guest whose boot chain nobody pinned can write any digest it likes.
+const GUEST_PINS: [GuestPin; 3] = [
+    GuestPin { hardware: "tdx", all: &["mr_td", "rtmr0", "rtmr1", "rtmr2"], any: &[] },
+    GuestPin { hardware: "sev-snp", all: &[], any: &["measurement", "id_key_digest", "author_key_digest"] },
+    GuestPin { hardware: "nitro", all: &[], any: &["pcr0", "pcr8"] },
+];
+
+impl GuestPin {
+    fn pins(&self, rule: &BTreeMap<String, String>) -> bool {
+        // All zero is what the hardware reports for something that is not there (no ID block, no
+        // signing certificate, nothing measured): it is shared by every guest without one.
+        let identifies =
+            |name: &&str| rule.get(*name).is_some_and(|value| value.strip_prefix("0x").unwrap_or(value).bytes().any(|b| b != b'0'));
+        self.all.iter().all(identifies) && (self.any.is_empty() || self.any.iter().any(identifies))
+    }
+}
+
 impl Policy {
+    /// Refuse a measurement policy under which a workload digest would be the guest's word only.
+    /// With no policy at all the `measurements` check fails, so nothing needs refusing.
+    ///
+    /// Every rule must pin a guest, and at least one a guest of this `hardware`. A rule for other
+    /// hardware may stand beside it (one policy for several clouds): it names a measurement this
+    /// hardware does not have, so it never matches here.
+    pub fn require_pinned_guest(&self, hardware: &str) -> Result<(), VerifyError> {
+        let pinned = match &self.measurements {
+            None => true,
+            Some(MeasurementPolicy::Any) => false,
+            Some(MeasurementPolicy::Allow(rules)) => {
+                rules.iter().all(|rule| GUEST_PINS.iter().any(|pin| pin.pins(rule)))
+                    && rules.iter().any(|rule| GUEST_PINS.iter().any(|pin| pin.hardware == hardware && pin.pins(rule)))
+            }
+        };
+        if pinned {
+            return Ok(());
+        }
+        Err(VerifyError::unsupported(
+            "a workload digest is written by the guest, so it identifies a workload only in a guest that is pinned: every measurements.allow rule must name mr_td, rtmr0, rtmr1 and rtmr2 (TDX), measurement, id_key_digest or author_key_digest (SEV-SNP), or pcr0 or pcr8 (Nitro), with values that are not all zero (all zero means absent), and at least one rule must do so for the hardware of this evidence",
+        ))
+    }
+
     /// Refuse a policy that would let a trust anchor fail, or that cannot mean anything.
     pub fn validate(&self) -> Result<(), VerifyError> {
+        self.validated_workload_digest().map(drop)
+    }
+
+    /// `validate`, and the digest of `workload_manifest` when there is one: a manifest is
+    /// validated and hashed once per request.
+    pub(crate) fn validated_workload_digest(&self) -> Result<Option<String>, VerifyError> {
         if let Some(name) = self.optional_checks.iter().find(|n| !OPTIONAL_ALLOWED.contains(n)) {
             return Err(VerifyError::unsupported(format!("the {name} check cannot be optional (only tcb, rtmr3, compose and gpu may be)")));
         }
@@ -392,6 +458,7 @@ impl Policy {
                 }
             }
         }
+        let workload_digest = self.workload_manifest.as_ref().map(compute_workload_digest).transpose()?;
         for (list, allowed) in
             [(&self.snp.allowed_products, &["Milan", "Genoa", "Turin"][..]), (&self.snp.allowed_signers, &["vcek", "vlek"][..])]
         {
@@ -401,7 +468,7 @@ impl Policy {
                 return Err(VerifyError::unsupported(format!("the list must name some of {}", allowed.join(", "))));
             }
         }
-        Ok(())
+        Ok(workload_digest)
     }
 }
 
@@ -449,7 +516,8 @@ pub struct Verdict {
     /// True only when every check passed or was marked optional by the policy.
     pub ok: bool,
     /// `ok`; `attestation_rejected`; `measurements_changed` when the only failed checks are
-    /// `measurements` (SPEC §6); or the code of `error`.
+    /// `measurements` (SPEC §6); `workload_digest_missing` or `workload_digest_mismatch` when it
+    /// is `workload` (UNIVERSAL §8.3); or the code of `error`.
     pub result: &'static str,
     pub provider: String,
     /// `tdx`, `sev-snp`, `nitro`; absent when the evidence could not be read that far.
@@ -465,6 +533,10 @@ pub struct Verdict {
     pub facts: Map<String, Value>,
     /// The measured values the policy judged.
     pub measurements: BTreeMap<String, String>,
+    /// The workload digest the evidence is bound to and the caller pinned. Only in a verdict
+    /// that is ok.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_digest: Option<String>,
     /// Set when the request could not be judged at all; `checks` is then empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<VerifyError>,
@@ -494,6 +566,7 @@ impl Verdict {
             checks: vec![],
             facts: Map::new(),
             measurements: BTreeMap::new(),
+            workload_digest: None,
             error: Some(error),
             engine: ENGINE,
         }

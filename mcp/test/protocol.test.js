@@ -191,6 +191,18 @@ test("the argument check agrees with a standard JSON Schema validator on every t
   const request = milanOk();
   const samples = {
     list_providers: [{}, { now: 1 }, { anything: null }],
+    verify_attestation: [
+      { provider: request.provider, evidence: request.evidence, expect: request.expect, policy: request.policy },
+      {},
+      { provider: "browser-tee" },
+      { provider: "browser-tee", evidence: {}, expected_workload_digest: 5 },
+      { provider: "browser-tee", evidence: {}, workload_manifest: { schema: "workload/v2", baseDigest: "", layers: [{ name: "x", sha256: "" }] } },
+      { provider: "browser-tee", evidence: {}, workload_manifest: { schema: "workload/v1", baseDigest: "", layers: [] } },
+      { provider: "browser-tee", evidence: {}, workload_manifest: { schema: "workload/v1", baseDigest: "", layers: [{ name: "x", sha256: "", bytes: 1.5 }] } },
+      { provider: "browser-tee", evidence: {}, workload_manifest: { schema: "workload/v1", baseDigest: "", layers: [{ name: "x", sha256: "" }] } },
+      { provider: "browser-tee", evidence: {}, now: 1 },
+      { provider: "browser-tee", evidence: {}, host: {} },
+    ],
     verify_enclave: [
       { request },
       {},

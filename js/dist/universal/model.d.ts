@@ -25,6 +25,7 @@ export interface Expect {
     public_key?: string;
     tls_exporter?: string;
     tls_spki_sha256?: string;
+    workload_digest?: string;
 }
 export type Part = {
     utf8: string;
@@ -61,6 +62,17 @@ export interface TdxPolicy {
 export type MeasurementPolicy = "any" | {
     allow: Map<string, string>[];
 };
+export interface WorkloadLayer {
+    name: string;
+    sha256: string;
+    bytes?: bigint;
+}
+export interface WorkloadManifest {
+    schema: string;
+    baseDigest: string;
+    layers: WorkloadLayer[];
+    profileDigest?: string;
+}
 export interface Policy {
     allowed_tcb_statuses: string[];
     optional_checks: CheckName[];
@@ -69,6 +81,7 @@ export interface Policy {
     max_age_seconds?: bigint;
     snp: SnpPolicy;
     tdx: TdxPolicy;
+    workload_manifest?: WorkloadManifest;
 }
 export interface Collateral {
     tdx?: Json;
@@ -147,6 +160,10 @@ export interface StructOptions {
  */
 export declare function struct<T>(fields: Fields<T>, { denyUnknown, asList, denyRepeated }?: StructOptions): Reader<T>;
 export declare const bindingSpec: Reader<BindingSpec>;
+export declare const workloadManifest: Reader<WorkloadManifest>;
+export declare const workloadDigestCall: Reader<{
+    manifest: WorkloadManifest;
+}>;
 export declare const request: Reader<Request>;
 export declare const host: Reader<Host>;
 export declare const call: Reader<{
@@ -167,5 +184,14 @@ export declare const exporterCall: Reader<ExporterCall>;
 export { required, withDefault, maybe, present };
 /** Every name a measurement rule may use, over all hardware kinds. */
 export declare const MEASUREMENT_NAMES: readonly string[];
+/**
+ * Refuse a measurement policy under which a workload digest would be the guest's word only: the
+ * guest writes the digest itself. With no policy at all the `measurements` check fails.
+ *
+ * Every rule must pin a guest, and at least one a guest of this `hardware`. A rule for other
+ * hardware may stand beside it (one policy for several clouds): it names a measurement this
+ * hardware does not have, so it never matches here.
+ */
+export declare function requirePinnedGuest({ measurements }: Policy, hardware: string): void;
 /** Refuse a policy that would let a trust anchor fail, or that cannot mean anything. */
 export declare function validatePolicy(p: Policy): void;

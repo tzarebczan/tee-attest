@@ -18,6 +18,8 @@ export interface Bundle {
     dstack?: DstackWorkload;
     /** Set when the provider's evidence should carry GPU evidence: whether it does. Adds the `gpu` check. */
     gpu?: boolean;
+    /** The workload digest the guest says it runs: a claim, until the binding commits to it and it is the pinned one. */
+    workloadDigest?: string;
 }
 export interface Adapter {
     info(): ProviderInfo;
@@ -26,11 +28,15 @@ export interface Adapter {
 }
 /**
  * The canonical evidence shape (UNIVERSAL §3.2): exactly one of `tdx`, `snp`, `nitro`, and
- * for a dstack workload `event_log` and `app_compose` beside `tdx`.
+ * for a dstack workload `event_log` and `app_compose` beside `tdx`, and optionally the
+ * `workload_digest` the guest says it runs.
  */
 export declare function canonical(evidence: Json, allowed: readonly string[], provider: string): {
     hardware: HardwareEvidence;
     workload?: DstackWorkload;
+    claimed: {
+        workloadDigest?: string;
+    };
 };
 /** The built-in adapters, in the order `providers` lists them. */
 export declare const BUILTIN: readonly Adapter[];

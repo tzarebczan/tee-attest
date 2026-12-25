@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -32,6 +33,7 @@ from typing import Any, NoReturn
 WASM_ENV = "TEE_ATTEST_WASM"
 
 _U32 = 0xFFFF_FFFF
+_WORKLOAD_DIGEST = re.compile(r"[0-9a-f]{64}")
 _INTERFACE: dict[str, tuple[list[str], list[str]] | None] = {
     "memory": None,
     "tee_attest_alloc": (["i32"], ["i32"]),
@@ -193,7 +195,7 @@ class UniversalEngine:
     def call(self, op: str, input: object = None) -> Any:
         """One call with a JSON value in and a JSON value out.
 
-        ``op`` is ``verify``, ``inspect``, ``providers``, ``tls13_exporter`` or ``version``. An
+        ``op`` is ``verify``, ``inspect``, ``providers``, ``tls13_exporter``, ``workload_digest`` or ``version``. An
         input that ``json`` cannot encode raises its ``TypeError`` or ``ValueError`` before the
         engine is called.
         """
@@ -252,6 +254,17 @@ class UniversalEngine:
         value = answer.get("value")
         if not isinstance(value, str):
             raise UniversalEngineError("the engine's answer to tls13_exporter has no value")
+        return value
+
+    def compute_workload_digest(self, manifest: dict[str, Any]) -> str:
+        """The digest of a ``workload/v1`` manifest: what a guest binds into its evidence and a caller pins."""
+        answer = self._call_object("workload_digest", {"manifest": manifest})
+        refused = _refused(answer)
+        if refused is not None:
+            raise UniversalEngineError(refused)
+        value = answer.get("value")
+        if not isinstance(value, str) or _WORKLOAD_DIGEST.fullmatch(value) is None:
+            raise UniversalEngineError("the engine's answer to workload_digest is not a digest of 64 lowercase hex characters")
         return value
 
     def version(self) -> dict[str, Any]:

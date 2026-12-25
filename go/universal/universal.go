@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -98,7 +99,8 @@ type EngineInfo struct {
 type Verdict struct {
 	// OK is true only when every check that is not optional passed.
 	OK bool `json:"ok"`
-	// Result is ok, attestation_rejected, measurements_changed, or the code of Error.
+	// Result is ok, attestation_rejected, measurements_changed, workload_digest_missing,
+	// workload_digest_mismatch, or the code of Error.
 	Result       string  `json:"result"`
 	Provider     string  `json:"provider"`
 	Hardware     string  `json:"hardware,omitempty"`
@@ -108,8 +110,10 @@ type Verdict struct {
 	// Facts is what the verified evidence says. Numbers are json.Number.
 	Facts        map[string]any    `json:"facts"`
 	Measurements map[string]string `json:"measurements"`
-	Error        *AnswerError      `json:"error,omitempty"`
-	Engine       EngineInfo        `json:"engine"`
+	// WorkloadDigest is the workload the evidence is bound to and the caller pinned. Set only when OK.
+	WorkloadDigest string       `json:"workload_digest,omitempty"`
+	Error          *AnswerError `json:"error,omitempty"`
+	Engine         EngineInfo   `json:"engine"`
 	// Raw is the answer as the engine wrote it.
 	Raw json.RawMessage `json:"-"`
 }
@@ -364,4 +368,31 @@ func (e *Engine) Providers(ctx context.Context, host *Host) ([]Provider, error) 
 		return nil, &Error{Op: "providers", Message: "the engine's answer has no list"}
 	}
 	return answer.Providers, nil
+}
+
+// workloadDigestPattern is how a workload digest is written (UNIVERSAL §8.3).
+var workloadDigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// ComputeWorkloadDigest gives the digest of a workload/v1 manifest (UNIVERSAL §8.3): what a
+// guest binds into its evidence and a caller pins. manifest is its JSON: a map, a struct or a
+// json.RawMessage. A malformed manifest is an error.
+func (e *Engine) ComputeWorkloadDigest(ctx context.Context, manifest any) (string, error) {
+	raw, err := e.Call(ctx, "workload_digest", map[string]any{"manifest": manifest})
+	if err != nil {
+		return "", err
+	}
+	var answer struct {
+		Value string       `json:"value"`
+		Error *AnswerError `json:"error"`
+	}
+	if err := decode("workload_digest", raw, &answer); err != nil {
+		return "", err
+	}
+	if answer.Error != nil {
+		return "", &Error{Op: "workload_digest", Message: answer.Error.Message}
+	}
+	if !workloadDigestPattern.MatchString(answer.Value) {
+		return "", &Error{Op: "workload_digest", Message: "the engine's answer is not a digest of 64 lowercase hex characters"}
+	}
+	return answer.Value, nil
 }

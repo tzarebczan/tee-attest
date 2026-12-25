@@ -107,7 +107,7 @@ tee_attest_free(ptr, len)
 tee_attest_call(op, op_len, input, input_len) -> (ptr << 32) | len
 ```
 
-`op` is `verify`, `inspect`, `providers`, `tls13_exporter` or `version`; the input and the
+`op` is `verify`, `inspect`, `providers`, `tls13_exporter`, `workload_digest` or `version`; the input and the
 answer are UTF-8 JSON (UNIVERSAL §2 and §3). Free the inputs and the answer with
 `tee_attest_free`. A trap means the call has no answer: treat it as not verified and start a
 new instance.

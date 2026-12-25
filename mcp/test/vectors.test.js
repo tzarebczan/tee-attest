@@ -7,7 +7,7 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import { Engine } from "@tzarebczan/tee-attest-wasm";
 import { allVectors, disagreements, opOf } from "../../wasm/test/vector-check.js";
 import { createMcpServer } from "../src/index.js";
-import { longStrings, NOT_VERIFIED, VERIFIED } from "./helpers.js";
+import { longStrings, NOT_VERIFIED, vector as named, VERIFIED } from "./helpers.js";
 
 const ERRORS = ["evidence_malformed", "unsupported_request", "verifier_unavailable"];
 
@@ -79,4 +79,41 @@ test("the vectors' registered providers show in list_providers, and only from th
   const refused = await plain.callTool("verify_enclave", { request: registered.request });
   assert.equal(refused.structuredContent.verdict.result, "unsupported_request");
   assert.equal(refused.isError, true);
+});
+
+test("verify_attestation: the workload at the top level gives the verdict of the universal request", async () => {
+  const engine = await Engine.load();
+  const at = ({ now, ...host }) => createMcpServer({ engine, host, now: () => now });
+  for (const [name, provider] of [["browser-tee-snp", "browser-tee"], ["browser-tee-tdx", "browser-tee"], ["gcp-cvm-workload", "gcp-cvm"], ["tank-workload", "tank"], ["sandbox-workload", "sandbox"], ["phala-dstack-workload", "phala-dstack"], ["aws-nitro-workload", "aws-nitro"], ["browser-tee-tampered-layer", "browser-tee"], ["browser-tee-observed-digest-missing", "browser-tee"]]) {
+    const { request, host, expect } = named("workload.json", name);
+    const { workload_digest, ...session } = request.expect;
+    const { workload_manifest, ...policy } = request.policy;
+    // No binding is given: with a workload pinned, workload/v1 is the default for every provider.
+    const args = { provider, evidence: request.evidence, expect: session, policy, expected_workload_digest: workload_digest, ...(workload_manifest ? { workload_manifest } : {}), ...(request.collateral ? { collateral: request.collateral } : {}) };
+    const { structuredContent: out } = await at(host).callTool("verify_attestation", args);
+    assert.deepEqual(out.verdict, engine.verify(request, host), name);
+    assert.equal(out.verdict.result, expect.result, name);
+    // These vectors have roots of their own: never safe, whatever the workload says.
+    assert.equal(out.safe_to_send_secrets, false, name);
+  }
+});
+
+test("verify_attestation refuses a workload given twice, a malformed manifest, and any software", async () => {
+  const engine = await Engine.load();
+  const { request, host } = named("workload.json", "browser-tee-snp");
+  const { now, ...fixed } = host;
+  const mcp = createMcpServer({ engine, host: fixed, now: () => now });
+  const { workload_manifest, ...policy } = request.policy;
+  const { provider, evidence, expect } = request;
+  for (const args of [
+    { provider, evidence, expect, policy, expected_workload_digest: "00".repeat(32) },
+    { provider, evidence, expect, policy: request.policy, workload_manifest },
+    { provider, evidence, expect, policy, workload_manifest: { ...workload_manifest, layers: [] } },
+    { provider, evidence, expect, policy, workload_manifest: { ...workload_manifest, layers: [{ name: "x", sha256: "00".repeat(32), bytes: -1 }] } },
+    { provider, evidence, expect, policy: { measurements: "any" } },
+  ]) {
+    const result = await mcp.callTool("verify_attestation", args);
+    assert.equal(result.structuredContent.verdict.result, "unsupported_request");
+    assert.equal(result.structuredContent.safe_to_send_secrets, false);
+  }
 });
