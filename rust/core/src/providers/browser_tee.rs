@@ -25,8 +25,8 @@ impl ProviderAdapter for BrowserTee {
             bindings: kinds(&OFFERED),
             gaps: vec![
                 "The guest itself writes the workload digest into its report data. It is worth what the pinned boot chain is worth: when the measurements do not cover the root filesystem (dm-verity with its root hash in the measured kernel command line), whoever can change the disk can claim any digest.".into(),
-                "On Google Cloud SEV-SNP the launch measurement covers the firmware only, so there the digest is the guest's own statement.".into(),
-                "Tested with synthetic evidence in the format browser-tee guests produce, not yet with a recorded browser-tee session.".into(),
+                "On Google Cloud SEV-SNP the launch measurement covers firmware only. Pin the boot chain separately; the Shielded VM vTPM adds trust in Google.".into(),
+                "Live workload/v1 checks cover browser-tee v023 on GCP C3 and N2D, not a live Nitro browser.".into(),
             ],
             builtin: true,
         }

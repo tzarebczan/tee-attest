@@ -117,6 +117,9 @@ it("permits a signed zero RTMR2 only with explicit UKI opt-in and complete boot 
     policy.measurements = { allow: [pin] };
     expect((await verify(request, host)).result).toBe("unsupported_request");
   }
+  policy.measurements = { allow: [{ ...rule, rtmr2: "00" }] };
+  expect((await verify(request, host)).result).toBe("unsupported_request");
+  expect(wasm.verify(request, host).result).toBe("unsupported_request");
   policy.measurements = { allow: [rule] };
   delete policy.tdx;
   expect((await verify(request, host)).result).toBe("unsupported_request");

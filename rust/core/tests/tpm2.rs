@@ -131,6 +131,9 @@ fn tdx_allow_zero_rtmr2_uki_requires_explicit_pin_and_opt_in() {
     ]);
     // Default (opt-in false): rejects all-zero rtmr2.
     assert!(make_policy(false, with_zero_rtmr2.clone()).require_pinned_guest("tdx").is_err());
+    let mut short = with_zero_rtmr2.clone();
+    short.insert("rtmr2".into(), "00".into());
+    assert!(make_policy(true, short).require_pinned_guest("tdx").is_err());
     // Opt-in true with explicit rtmr2 pin and non-zero mr_td/rtmr0/rtmr1: accepted!
     assert!(make_policy(true, with_zero_rtmr2).require_pinned_guest("tdx").is_ok());
 

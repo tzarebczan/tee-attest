@@ -74,10 +74,10 @@ adapters (UNIVERSAL §9) and what each has actually been tested with, as of 2026
 | `aws-nitro` | Nitro | genuine AWS attestation documents (production mode and debug mode) against the pinned AWS root; synthetic and tampered documents | supported |
 | `custom` | TDX, SEV-SNP, Nitro | the genuine evidence of every kind, in the canonical shape | supported |
 | `phala-dstack` | TDX | genuine dstack evidence recorded from NEAR AI's dstack enclaves; **not** Phala Cloud's own endpoints | preview |
-| `gcp-cvm` | TDX, SEV-SNP | a genuine AMD Milan report and a genuine TDX quote of the same formats; **not** evidence captured on Google Cloud | preview |
+| `gcp-cvm` | TDX, SEV-SNP | live Google Cloud N2D and C3 guests | preview |
 | `tank` | TDX, SEV-SNP | synthetic SEV-SNP evidence in the real format; **not** a Tank Machine on real hardware | preview |
 | `sandbox` | TDX, SEV-SNP, Nitro | synthetic evidence bound to real TLS 1.3 connections, including a relay in the middle; **not** a sandbox on real hardware | preview |
-| `browser-tee` | TDX, SEV-SNP, Nitro | synthetic evidence with the report data browser-tee guests compute; **not** a recorded browser-tee session | preview |
+| `browser-tee` | TDX, SEV-SNP, Nitro | live v023 `workload/v1` on GCP C3 TDX and N2D SNP with TPM replay; no live Nitro browser | preview |
 
 Gaps of the engine as a whole (each adapter's own are listed by the `providers` operation):
 

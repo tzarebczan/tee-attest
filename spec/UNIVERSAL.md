@@ -706,8 +706,8 @@ verdict is `ok`. Use `required: true` when relying on a TPM. A supplied quote is
 
 A passing check supplies `facts.tpm` with `verified: true`, `trust_anchor`, `ak_subject_cn`,
 `ak_spki_sha256`, the quoted `pcrs`, `event_log_verified`, `event_count` and `pcr4_boot_digests`.
-Only **quoted** PCRs are authenticated by replay. The current engine requires a matching log
-entry for `expected_pcr4_boot_digest` but does **not** by itself require PCR 4 in the quote.
+Only **quoted** PCRs are authenticated by replay. `expected_pcr4_boot_digest` requires a matching log
+entry and PCR 4 in the quote. The engine reports no PCR 4 digests for an unquoted PCR 4.
 To rely on the boot event, also set `policy.tpm.pcrs["4"]` to a reviewed final PCR value.
 An unquoted log entry is not proof of measured boot. `inspect` verifies none of this.
 
@@ -962,8 +962,9 @@ Not checked, written down rather than hidden:
 - **What a workload digest rests on.** The engine checks that the guest is pinned, not that the
   pinned measurements cover the disk its layers come from (§8.3).
 - **Google Cloud, Phala Cloud, Tank, sandbox and browser-tee evidence** in the vectors is genuine evidence
-  of the same hardware formats recorded elsewhere, or synthetic. None was captured on those
-  platforms yet.
+  of the same hardware formats recorded elsewhere, or synthetic. Separately, live GCP C3 and
+  N2D browser-tee v023 guests passed native workload/v1 verification. The TPM fixture in
+  `rust/core/tests` was captured on N2D.
 - **Nitro freshness** is judged only when the policy sets `max_age_seconds`; the certificate
   validity (about three hours) always is.
 - **Launch endorsements** (Google's signed firmware reference values, AMD ID blocks beyond

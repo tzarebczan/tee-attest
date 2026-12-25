@@ -242,14 +242,8 @@ fn verify_ak_chain(leaf: &Cert, intermediates: &[Cert], root: &Cert, now_unix_s:
     if intermediates.len() > MAX_CHAIN_LEN {
         return Err("AK certificate chain too deep".into());
     }
-    leaf.valid_at(now_unix_s)?;
-    if let Some(ext) = leaf.unknown_critical_extension() {
-        return Err(format!("AK cert has unknown critical extension {ext}"));
-    }
     root.valid_at(now_unix_s)?;
-    if root.ca_path_len().is_none() {
-        return Err("TPM root certificate is not a signing CA".into());
-    }
+    let root_limit = root.ca_path_len().ok_or("TPM root certificate is not a signing CA")?;
     if let Some(ext) = root.unknown_critical_extension() {
         return Err(format!("TPM root cert has unknown critical extension {ext}"));
     }
@@ -259,6 +253,9 @@ fn verify_ak_chain(leaf: &Cert, intermediates: &[Cert], root: &Cert, now_unix_s:
     let mut used = vec![false; intermediates.len()];
     for depth in 0..=intermediates.len() {
         if current.issued_by_name(root) && current.verify_signed_by(root).is_ok() {
+            if root_limit.is_some_and(|max| depth > usize::from(max)) {
+                return Err("TPM root CA pathLenConstraint violated".into());
+            }
             return Ok(());
         }
         let next = intermediates
@@ -310,9 +307,11 @@ fn replay_tcg2_event_log(evlog: &[u8], quoted: &BTreeMap<u32, [u8; 32]>) -> Resu
         if dsz == 0 || dsz > 128 {
             return Err(format!("invalid digest size {dsz} for alg {alg_id:#06x}"));
         }
-        alg_sizes.insert(alg_id, dsz);
+        if alg_sizes.insert(alg_id, dsz).is_some() {
+            return Err("duplicate digest algorithm in TCG2 header".into());
+        }
     }
-    if !alg_sizes.contains_key(&TPM_ALG_SHA256) {
+    if alg_sizes.get(&TPM_ALG_SHA256) != Some(&32) {
         return Err("TCG2 event log lacks SHA-256 bank".into());
     }
 
@@ -346,6 +345,9 @@ fn replay_tcg2_event_log(evlog: &[u8], quoted: &BTreeMap<u32, [u8; 32]>) -> Resu
                 return Err("truncated TCG2 digest bytes".into());
             }
             if alg_id == TPM_ALG_SHA256 && dsz == 32 {
+                if sha256_dig.is_some() {
+                    return Err("duplicate SHA-256 digest in TCG2 event".into());
+                }
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&evlog[pos..pos + 32]);
                 sha256_dig = Some(arr);
@@ -376,7 +378,7 @@ fn replay_tcg2_event_log(evlog: &[u8], quoted: &BTreeMap<u32, [u8; 32]>) -> Resu
                 h.update(pcrs[pcr_idx as usize]);
                 h.update(dig);
                 pcrs[pcr_idx as usize] = h.finalize().into();
-                if pcr_idx == 4 && ev_type == EV_EFI_BOOT_SERVICES_APPLICATION {
+                if pcr_idx == 4 && quoted.contains_key(&4) && ev_type == EV_EFI_BOOT_SERVICES_APPLICATION {
                     pcr4_boot_digests.push(hex::encode(dig));
                 }
             }
@@ -410,6 +412,10 @@ pub fn verify_tpm2_quote(
         return Err("evidence.tpm.ak_cert must contain exactly one certificate".into());
     }
     let ak_cert = &ak_certs[0];
+    ak_cert.valid_at(now_unix_s)?;
+    if !ak_cert.permits_attestation() || ak_cert.unknown_critical_extension().is_some() {
+        return Err("AK must be a signing end entity with supported critical extensions".into());
+    }
 
     let mut intermediates = Vec::new();
     for (i, raw) in evidence.cert_chain.iter().enumerate() {
@@ -492,6 +498,9 @@ pub fn verify_tpm2_quote(
         }
     }
     if let Some(want_pcr4) = &policy.expected_pcr4_boot_digest {
+        if !quoted_pcrs.contains_key(&4) {
+            return Err("expected_pcr4_boot_digest requires quoted PCR 4".into());
+        }
         let want = want_pcr4.trim().to_ascii_lowercase();
         if !event_log_verified {
             return Err("policy.tpm.expected_pcr4_boot_digest requires a verified TCG2 event_log".into());
@@ -510,4 +519,21 @@ pub fn verify_tpm2_quote(
         event_log_verified,
         pcr4_boot_digests,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+
+    #[test]
+    fn unquoted_boot_events_are_not_reported() {
+        let fixture: Tpm2Evidence = serde_json::from_str(include_str!("../../tests/fixtures/gcp-n2d-tpm2.json")).unwrap();
+        let log = base64::engine::general_purpose::STANDARD.decode(fixture.event_log.unwrap()).unwrap();
+        let pcr0 = hex::decode(&fixture.pcrs["0"]).unwrap().try_into().unwrap();
+        let (_, boot) = replay_tcg2_event_log(&log, &BTreeMap::from([(0, pcr0)])).unwrap();
+        assert!(boot.is_empty());
+        let ca = decode_pem_or_der_certs(GCP_TPM_ROOT_CA_PEM, "test CA").unwrap();
+        assert!(!ca[0].permits_attestation());
+    }
 }
