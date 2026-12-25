@@ -52,6 +52,8 @@ pub struct Bundle {
     /// The workload digest the guest says it runs, as `evidence.workload_digest`. A claim: it
     /// counts only when the binding commits to it and it is the pinned one.
     pub workload_digest: Option<String>,
+    /// Optional TPM 2.0 quote + TCG2 event log bound to the hardware report via qualifying_data.
+    pub tpm: Option<crate::hardware::tpm2::Tpm2Evidence>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -229,6 +231,8 @@ struct CanonicalEvidence {
     app_compose: Option<String>,
     #[serde(default)]
     workload_digest: Option<String>,
+    #[serde(default)]
+    tpm: Option<crate::hardware::tpm2::Tpm2Evidence>,
 }
 
 /// Canonical evidence, read.
@@ -236,11 +240,19 @@ pub struct Canonical {
     pub hardware: HardwareEvidence,
     pub dstack: Option<DstackWorkload>,
     pub workload_digest: Option<String>,
+    pub tpm: Option<crate::hardware::tpm2::Tpm2Evidence>,
 }
 
 impl Canonical {
     pub fn bundle(self, binding: Binding) -> Bundle {
-        Bundle { hardware: self.hardware, binding, dstack: self.dstack, gpu: None, workload_digest: self.workload_digest }
+        Bundle {
+            hardware: self.hardware,
+            binding,
+            dstack: self.dstack,
+            gpu: None,
+            workload_digest: self.workload_digest,
+            tpm: self.tpm,
+        }
     }
 }
 
@@ -307,7 +319,7 @@ pub fn canonical(evidence: &Value, allowed: &[String], provider: &str) -> Result
     if workload.is_some() && hardware.kind != "tdx" {
         return Err(VerifyError::unsupported("event_log and app_compose describe a dstack workload, which needs a TDX quote"));
     }
-    Ok(Canonical { hardware, dstack: workload, workload_digest: claimed_digest(parsed.workload_digest, provider)? })
+    Ok(Canonical { hardware, dstack: workload, workload_digest: claimed_digest(parsed.workload_digest, provider)?, tpm: parsed.tpm })
 }
 
 pub(crate) fn kinds(list: &[&str]) -> Vec<String> {

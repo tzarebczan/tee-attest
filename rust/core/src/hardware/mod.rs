@@ -7,6 +7,7 @@
 pub mod nitro;
 pub mod snp;
 pub mod tdx;
+pub mod tpm2;
 
 use crate::model::SnpTcb;
 use crate::trust::Host;

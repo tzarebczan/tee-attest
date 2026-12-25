@@ -52,6 +52,7 @@ impl ProviderAdapter for AwsNitro {
             dstack: None,
             gpu: None,
             workload_digest: claimed_digest(evidence.workload_digest, "aws-nitro")?,
+            tpm: None,
         })
     }
 }

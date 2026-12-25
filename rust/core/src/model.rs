@@ -44,6 +44,8 @@ pub enum CheckName {
     Compose,
     #[serde(rename = "gpu")]
     Gpu,
+    #[serde(rename = "tpm")]
+    Tpm,
     #[serde(rename = "measurements")]
     Measurements,
 }
@@ -66,6 +68,7 @@ impl CheckName {
             CheckName::Rtmr3 => "rtmr3",
             CheckName::Compose => "compose",
             CheckName::Gpu => "gpu",
+            CheckName::Tpm => "tpm",
             CheckName::Measurements => "measurements",
         }
     }
@@ -284,6 +287,9 @@ pub struct Policy {
     pub snp: SnpPolicy,
     #[serde(default)]
     pub tdx: TdxPolicy,
+    /// Optional TPM 2.0 measured-boot policy (GCP N2D SEV-SNP vTPM and bare-metal TPM 2.0 / SVSM).
+    #[serde(default)]
+    pub tpm: crate::hardware::tpm2::TpmPolicy,
     /// The layers the workload must be made of. Its digest is what `expect.workload_digest`
     /// pins, or the pin itself when that is left out (UNIVERSAL §8.3).
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
@@ -300,6 +306,7 @@ impl Default for Policy {
             max_age_seconds: None,
             snp: SnpPolicy::default(),
             tdx: TdxPolicy::default(),
+            tpm: crate::hardware::tpm2::TpmPolicy::default(),
             workload_manifest: None,
         }
     }
