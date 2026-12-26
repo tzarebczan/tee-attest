@@ -1,7 +1,7 @@
 // A strict CBOR decoder for COSE_Sign1 and the Nitro attestation document (RFC 8949).
 //
-// Definite lengths only, no floats, no duplicate map keys, no trailing bytes, bounded depth
-// and item count. What it refuses, a verifier has no reason to accept.
+// Only the outer Nitro payload map may use an indefinite length. No floats, duplicate
+// map keys or trailing bytes. Depth and item count are bounded.
 export class CborError extends Error {
 }
 const MAX_DEPTH = 8;
@@ -35,6 +35,12 @@ function same(a, b) {
     }
 }
 export function decode(bytes) {
+    return decodeOne(bytes, false);
+}
+export function decodeNitroPayload(bytes) {
+    return decodeOne(bytes, true);
+}
+function decodeOne(bytes, nitroPayload) {
     let at = 0;
     let items = 0;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -104,9 +110,14 @@ export function decode(bytes) {
                 return { kind: "array", value: out };
             }
             case 5: {
-                const n = length(info);
+                const count = nitroPayload && depth === 0 && info === 31 ? undefined : length(info);
                 const out = [];
-                for (let i = 0; i < n; i++) {
+                while (count === undefined || out.length < count) {
+                    // A break ends the map only where the next key would start.
+                    if (count === undefined && bytes[at] === 0xff) {
+                        at++;
+                        break;
+                    }
                     const key = item(depth + 1);
                     if (out.some(([k]) => same(k, key)))
                         throw new CborError("duplicate CBOR map key");

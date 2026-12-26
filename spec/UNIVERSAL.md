@@ -263,7 +263,10 @@ Not checked: AMD's certificate revocation list for the intermediate (§11).
 The attestation document: a COSE_Sign1 (RFC 9052) over a CBOR payload. `quote` passes when:
 
 1. the document is well-formed CBOR in the strict subset this engine reads: definite lengths
-   only, no duplicate map keys, no floats, no trailing bytes, bounded depth and size;
+   except for the outer map of the signed payload (some Nitro Sandboxes use a break
+   after the last pair). No indefinite lengths in nested values, the COSE envelope
+   or the protected header. No duplicate map keys, floats or trailing bytes.
+   Depth and size are bounded. Verify the original signed bytes without re-encoding;
 2. the protected header says ES384 and marks nothing critical;
 3. the payload has `module_id`, `digest` = `SHA384`, a non-zero `timestamp`, 1 to 32 PCRs of
    32, 48 or 64 bytes, `certificate` and a non-empty `cabundle`, with AWS's size limits;
@@ -1042,8 +1045,8 @@ Not checked, written down rather than hidden:
   shown, which no genuine quote at hand carries.
 - Tampered and malformed cases are derived from both kinds.
 
-380 vectors: `snp.json` 76, `nitro.json` 58, `tdx.json` 31, `bindings.json` 39,
-`providers.json` 44, `workload.json` 132. 300 of them demand an answer other than `ok`.
+382 vectors: `snp.json` 76, `nitro.json` 60, `tdx.json` 31, `bindings.json` 39,
+`providers.json` 44, `workload.json` 132. 301 of them demand an answer other than `ok`.
 
 Expectations are written by hand in `js/e2e/universal-vectors.ts` and the generator refuses to
 write a file when the engine disagrees with one. Every implementation runs every vector:

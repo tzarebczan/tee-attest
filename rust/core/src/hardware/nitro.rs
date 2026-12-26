@@ -69,7 +69,7 @@ fn parse(bytes: &[u8]) -> Result<Document, String> {
         return Err("the signature is not 96 bytes".into());
     }
 
-    let doc = cbor::decode(payload).map_err(|e| format!("the payload: {e}"))?;
+    let doc = cbor::decode_nitro_payload(payload).map_err(|e| format!("the payload: {e}"))?;
     if !matches!(doc, Cbor::Map(_)) {
         return Err("the payload is not a map".into());
     }

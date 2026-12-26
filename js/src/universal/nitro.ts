@@ -3,7 +3,7 @@
 // A document is a COSE_Sign1 (RFC 9052) signed with ES384 by a certificate that the document
 // carries, with its chain up to the AWS Nitro root. The root is pinned by the hash of its DER.
 
-import { type Cbor, CborError, bytesHeader, decode, get, getInt } from "./cbor.ts";
+import { type Cbor, CborError, bytesHeader, decode, decodeNitroPayload, get, getInt } from "./cbor.ts";
 import { concatBytes, hexEncode, utf8Bytes } from "./encoding.ts";
 import { type HardwareEvidence, type HardwareFacts, type Inspection, malformed, rejected } from "./hardware.ts";
 import type { Host } from "./model.ts";
@@ -39,9 +39,9 @@ function optionalBytes(payload: Cbor, name: string, max: number): Uint8Array | u
   throw malformed(`${name} is not a byte string of at most ${max} bytes`);
 }
 
-function decodePart(what: string, bytes: Uint8Array): Cbor {
+function decodePart(what: string, bytes: Uint8Array, decoder = decode): Cbor {
   try {
-    return decode(bytes);
+    return decoder(bytes);
   } catch (error) {
     if (!(error instanceof CborError)) throw error;
     throw malformed(what === "" ? error.message : `${what}: ${error.message}`);
@@ -63,7 +63,7 @@ function parse(bytes: Uint8Array): Document {
   if (getInt(header, COSE_HEADER_CRIT) !== undefined) throw malformed("the document marks a header critical that this verifier does not know");
   if (signaturePart.value.length !== 96) throw malformed("the signature is not 96 bytes");
 
-  const doc = decodePart("the payload", payloadPart.value);
+  const doc = decodePart("the payload", payloadPart.value, decodeNitroPayload);
   if (doc.kind !== "map") throw malformed("the payload is not a map");
   const moduleId = get(doc, "module_id");
   if (moduleId?.kind !== "text" || moduleId.value === "") throw malformed("module_id is missing or empty");

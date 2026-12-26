@@ -2,7 +2,7 @@
 //
 // A document is a COSE_Sign1 (RFC 9052) signed with ES384 by a certificate that the document
 // carries, with its chain up to the AWS Nitro root. The root is pinned by the hash of its DER.
-import { CborError, bytesHeader, decode, get, getInt } from "./cbor.js";
+import { CborError, bytesHeader, decode, decodeNitroPayload, get, getInt } from "./cbor.js";
 import { concatBytes, hexEncode, utf8Bytes } from "./encoding.js";
 import { malformed, rejected } from "./hardware.js";
 import { nitroRoots } from "./trust.js";
@@ -20,9 +20,9 @@ function optionalBytes(payload, name, max) {
         return value.value;
     throw malformed(`${name} is not a byte string of at most ${max} bytes`);
 }
-function decodePart(what, bytes) {
+function decodePart(what, bytes, decoder = decode) {
     try {
-        return decode(bytes);
+        return decoder(bytes);
     }
     catch (error) {
         if (!(error instanceof CborError))
@@ -50,7 +50,7 @@ function parse(bytes) {
         throw malformed("the document marks a header critical that this verifier does not know");
     if (signaturePart.value.length !== 96)
         throw malformed("the signature is not 96 bytes");
-    const doc = decodePart("the payload", payloadPart.value);
+    const doc = decodePart("the payload", payloadPart.value, decodeNitroPayload);
     if (doc.kind !== "map")
         throw malformed("the payload is not a map");
     const moduleId = get(doc, "module_id");
