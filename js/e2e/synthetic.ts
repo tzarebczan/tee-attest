@@ -495,3 +495,33 @@ const sha384 = (bytes: Uint8Array): Uint8Array => new Uint8Array(createHash("sha
 export const dstackEventDigest = ([event, payload]: DstackEvent) => sha384(cat(le(DSTACK_EVENT_TYPE, 4), ascii(":"), ascii(event), ascii(":"), payload));
 export const dstackRtmr3 = (events: DstackEvent[]) => events.reduce((register, event) => sha384(cat(register, dstackEventDigest(event))), filled(48, 0));
 export const dstackEventLog = (events: DstackEvent[]) => events.map((event) => ({ imr: 3, event_type: DSTACK_EVENT_TYPE, event: event[0], event_payload: hex(event[1]), digest: hex(dstackEventDigest(event)) }));
+
+/** A TPM2_Quote over the actual report and a one-event TCG2 SHA-256 log, signed by a throwaway AK. */
+export function tpmBoot(report: Uint8Array, validity: Validity) {
+  const ak = p256Key();
+  const subject = name([["CN", "Synthetic TPM AK"]]);
+  const cert = certificate({
+    serial: 1, issuer: { name: subject, key: ak.privateKey, kind: "ecdsa-sha256" },
+    subject, publicKey: ak.publicKey, ...validity, extensions: [basicConstraints(false), keyUsageDigitalSignature()],
+  });
+  const digest = sha256(ascii("synthetic UKI"));
+  const pcr4 = sha256(cat(filled(32, 0), digest));
+  const pcrs = { "4": hex(pcr4) };
+  const spec = cat(ascii("Spec ID Event03\0"), le(0, 4), unhex("00020002"), le(1, 4), le(0xb, 2), le(32, 2), le(0, 1));
+  const log = cat(
+    le(0, 4), le(3, 4), filled(20, 0), le(spec.length, 4), spec, // EV_NO_ACTION
+    le(4, 4), le(0x80000003, 4), le(1, 4), le(0xb, 2), digest, le(0, 4), // EV_EFI_BOOT_SERVICES_APPLICATION
+  );
+  const message = cat(
+    unhex("ff544347801800000020"), sha256(report), // magic, quote, empty signer, qualifying data
+    filled(25, 0), // clock info and firmware version
+    unhex("00000001000b031000000020"), sha256(pcr4), // one SHA-256 bank, PCR 4, digest
+  );
+  const rs = p256Raw(ak.privateKey, message);
+  const signature = cat(unhex("0018000b0020"), rs.slice(0, 32), unhex("0020"), rs.slice(32));
+  const raw64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
+  return {
+    evidence: { message: raw64(message), signature: raw64(signature), ak_cert: raw64(cert), pcrs, event_log: raw64(log) },
+    policy: { required: true, ak_spki_sha256: spkiSha256(ak.publicKey), require_event_log: true, expected_pcr4_boot_digest: hex(digest), pcrs },
+  };
+}

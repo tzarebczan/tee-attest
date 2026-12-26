@@ -54,7 +54,8 @@ That is what keeps a new provider from weakening anything.
 
 One operation, `verify`, takes a **request** (from whoever asks) and a **host** (from the
 application that embeds the engine). They are separate on purpose: nothing in a request can
-set the time, the trust anchors or the provider registry.
+set the time, the TEE vendor roots or the provider registry. TPM trust selectors (§8.4) are
+separate caller policy; never take them from the guest.
 
 ### 2.1 Request
 
@@ -86,7 +87,7 @@ Every object is closed: an unknown field anywhere in the request is `unsupported
 A misspelt policy field must not silently become no policy, and `"verified": true` has nowhere
 to go.
 
-A field may be left out; it may not be `null`. Many JSON writers turn an `undefined` into a
+A request or policy field may be left out; it may not be `null`. Provider evidence is parsed separately (§3.1). Many JSON writers turn an `undefined` into a
 missing field and a `NaN` into `null`, and a limit or an expectation that vanished that way
 would be a check the caller believes in and nobody runs. The engine refuses `null`
 (`unsupported_request`), and the JavaScript wrappers refuse a request that holds an
@@ -94,7 +95,7 @@ would be a check the caller believes in and nobody runs. The engine refuses `nul
 
 Binary values are hex (an optional `0x`, either case). Evidence and certificates may instead
 be standard base64 with the prefix `base64:`; certificates may be PEM. Values in `expect` are
-hex only.
+hex only. TPM fields have their own encodings (§8.4).
 
 ### 2.2 Host
 
@@ -132,7 +133,7 @@ take the host from their own configuration and refuse a request that tries to ca
   "provider": "aws-nitro",
   "hardware": "nitro",                      // tdx | sev-snp | nitro
   "binding": "fields",
-  "trust_anchors": "production",            // "custom" when the host replaced a pin for this hardware
+  "trust_anchors": "production",            // "custom" for host root overrides or a verified custom TPM anchor
   "checks": [
     { "name": "quote", "ok": true, "optional": false, "detail": "AWS Nitro signature chain verified up to the pinned root" },
     { "name": "no-debug", "ok": false, "optional": false, "detail": "a debug-mode enclave (PCR0 is zero): …" }
@@ -168,6 +169,7 @@ for people; programs read `name`, `ok`, `optional`.
 | `rtmr3`, `compose` | dstack workloads | the event log replays to the quote's RTMR3; the compose hash event matches the app compose (§8.1) | yes |
 | `gpu` | near, venice model enclaves | never in this engine (§4.7): it fails unless listed optional | yes |
 | `measurements` | all | the measurement policy accepts the software (§7.2) | no |
+| `tpm` | canonical TPM evidence or active TPM policy | the TPM quote binds the report and meets the measured-boot policy (§8.4) | no |
 
 At least one binding check (`nonce`, `report-data`, `channel-binding`, `signer-binding`,
 `key-binding`) always runs. When the caller gave no expectation the binding can use, a failing
@@ -454,7 +456,14 @@ differ and `channel-binding` fails, though every hardware check passes.
   "require_gpu": true,                         // dstack model enclaves (SPEC §4)
   "max_age_seconds": 300,                      // Nitro only: adds the freshness check
   "tdx": {
-    "min_tcb_evaluation_data_number": 21       // refuse Intel collateral older than this (§4.4)
+    "min_tcb_evaluation_data_number": 21,      // refuse Intel collateral older than this (§4.4)
+    "allow_zero_rtmr2_uki": false             // explicit opt-in only (§8.3)
+  },
+  "tpm": {                                    // measured boot (§8.4)
+    "required": true,
+    "require_event_log": true,
+    "pcrs": { "4": "…64 hex…" },
+    "expected_pcr4_boot_digest": "…64 hex…"
   },
   "snp": {
     "min_tcb": { "bootloader": 4, "tee": 0, "snp": 22, "microcode": 213 },   // for one product
@@ -480,7 +489,7 @@ A limit that cannot be judged is never ignored:
 
 ### 7.1 What cannot be turned off
 
-`quote`, `no-debug`, `guest-policy`, every binding check, `workload`, `freshness` and `measurements`
+`quote`, `no-debug`, `guest-policy`, every binding check, `workload`, `freshness`, `measurements` and `tpm`
 cannot be optional. Listing one is `unsupported_request`.
 
 AMD publishes no TCB status. Without `snp.min_tcb` the `tcb` check passes and its detail says
@@ -656,23 +665,6 @@ and `rtmr2` stays all zeros. A caller may opt in with `policy.tdx.allow_zero_rtm
 `rtmr2` must still be **explicitly pinned** (to `"00…00"`) so a non-zero `rtmr2` from a two-stage
 boot or injected command line is rejected.
 
-### 8.4 TPM 2.0 measured-boot binding (`evidence.tpm` / `policy.tpm`)
-
-For AMD SEV-SNP (or Intel TDX / bare-metal) hosts where the firmware launch measurement does not
-cover the guest OS image or UKI directly, evidence may include `evidence.tpm`:
-`{ message, signature, ak_cert, cert_chain?, pcrs, event_log? }` from a TPM 2.0 resource manager
-(`/dev/tpmrm0`). The engine runs the `tpm` check (never optional):
-
-- `TPMS_ATTEST.qualifying_data` must equal `SHA-256(hardware_report_bytes)` (anti-splice binding).
-- `TPMT_SIGNATURE` (ECDSA P-256/SHA-256 or RSASSA/SHA-256) must verify under the AK certificate.
-- The AK chain must validate against `policy.tpm.root_ca_pem` (custom bare-metal OEM CA, marking
-  `trust_anchors: "custom"`), `policy.tpm.ak_spki_sha256` (direct pinned bare-metal AK key), or the
-  embedded Google Cloud EK/AK Root CA (GCP Shielded VM).
-- When `event_log` is provided (or `policy.tpm.require_event_log: true`), the TCG2 crypto-agile
-  (`Spec ID Event03`) log must replay cleanly against every quoted SHA-256 PCR (including
-  `StartupLocality` on PCR 0), and PCR 4 `EV_EFI_BOOT_SERVICES_APPLICATION` digests are checked
-  against `policy.tpm.expected_pcr4_boot_digest` when pinned.
-
 At least one rule must pin a guest of the hardware the evidence is for. Rules for other hardware
 may stand beside it, so that one policy serves several clouds: each names a measurement this
 hardware does not have and so never matches here (§7.2). A policy with only such rules is
@@ -682,6 +674,48 @@ hardware does not have and so never matches here (§7.2). A policy with only suc
 layers are loaded from (dm-verity, with the root hash in the measured command line), whoever can
 change that disk keeps the measurements and claims any digest. On Google Cloud the SEV-SNP launch
 measurement covers the firmware only. The engine cannot see this: it is a property of the image.
+
+### 8.4 TPM 2.0 measured-boot binding (`evidence.tpm` / `policy.tpm`)
+
+For AMD SEV-SNP (or Intel TDX / bare-metal) hosts where the firmware launch measurement does not
+cover the guest OS image or UKI directly, evidence may include `evidence.tpm`:
+`{ message, signature, ak_cert, cert_chain?, pcrs, event_log? }` from a TPM 2.0 resource manager
+(`/dev/tpmrm0`). `message`, `signature` and `event_log` use standard base64 **without** a
+`base64:` prefix; `ak_cert` and each `cert_chain` entry are PEM or bare base64 DER. PCRs map
+quoted decimal indices to 64 hex digits (SHA-256, no `0x`).
+
+The engine runs `tpm` after `measurements` whenever canonical evidence supplies a non-null
+`tpm` or the policy requires one. A null `evidence.tpm` counts as absent. Provider-specific
+formats such as `phala-dstack` do not supply a TPM quote even if an extra field names one. `required: true`, a nonempty `pcrs`, `require_event_log: true` or an
+`expected_pcr4_boot_digest` each requires a quote. Missing required evidence fails `tpm`.
+Either trust selector also requires a quote. `ak_spki_sha256` and `root_ca_pem` are mutually
+exclusive and mark a successful verdict as using custom trust. Null pins are invalid.
+Null TPM policy fields produce `unsupported_request`. Conflicting anchors and boot digests
+without a final PCR 4 pin fail the `tpm` check (`attestation_rejected` on otherwise valid
+evidence). A supplied canonical quote is never optional:
+
+- `TPMS_ATTEST.qualifying_data` must equal `SHA-256(hardware_report_bytes)` (anti-splice binding).
+- `TPMT_SIGNATURE` (ECDSA P-256/SHA-256 or RSASSA/SHA-256) must verify under the AK certificate.
+- The signed PCR selection and digest must match the supplied PCRs. Every `policy.tpm.pcrs`
+  pin must be present and match.
+- `policy.tpm.ak_spki_sha256` pins the AK key directly instead of checking its certificate chain
+  (`facts.tpm.trust_anchor: "pinned-ak"`). Otherwise the chain must validate at `host.now` under
+  `policy.tpm.root_ca_pem` (marks `trust_anchors: "custom"` on success) or, by default, the
+  embedded Google Cloud EK/AK Root CA (GCP Shielded VM).
+- When `event_log` is provided (or `policy.tpm.require_event_log: true`), the TCG2 crypto-agile
+  (`Spec ID Event03`) log must replay cleanly against every quoted SHA-256 PCR (including
+  `StartupLocality` on PCR 0), and PCR 4 `EV_EFI_BOOT_SERVICES_APPLICATION` digests are checked
+  against `policy.tpm.expected_pcr4_boot_digest` when pinned.
+
+A passing check supplies `facts.tpm` with `verified: true`, `trust_anchor`, `ak_subject_cn`,
+`ak_spki_sha256`, the quoted `pcrs`, `event_log_verified`, `event_count` and `pcr4_boot_digests`.
+Only **quoted** PCRs are authenticated by replay. `expected_pcr4_boot_digest` requires a matching log
+entry and PCR 4 in the quote. The engine reports no PCR 4 digests for an unquoted PCR 4.
+A boot digest requires a reviewed final `policy.tpm.pcrs["4"]` pin. Event labels by themselves
+are unauthenticated. Every selection must include at least one PCR in 0..23. Even a pinned AK
+must be a valid signing end entity without unsupported critical extensions. This is not an AK
+revocation service or independent proof that the TPM and TEE are co-located.
+An unquoted log entry is not proof of measured boot. `inspect` verifies none of this.
 
 ## 9. Layer 3: provider adapters
 
@@ -723,6 +757,7 @@ each adapter, listed by `providers` and in [PROVIDERS.md](PROVIDERS.md), say exa
 { "nitro": { "document": "…" } }
 // with tdx only: "event_log": […], "app_compose": "…"   → a dstack workload (§8.1)
 // with any: "workload_digest": "…"   → the workload the guest says it runs (§8.3)
+// with any: "tpm": { "message": "…", "signature": "…", "ak_cert": "…", "pcrs": { … }, … } (§8.4)
 ```
 
 Evidence with two kinds, or with a field this shape does not have, is `evidence_malformed`.
@@ -804,8 +839,14 @@ over one instance per worker when each verification is independent.
 `js/src/universal/` is a second implementation of the engine in TypeScript on `@noble/curves`,
 `@noble/hashes`, WebCrypto and the JavaScript `dcap-qvl`, exported as `universal` from
 `@tzarebczan/tee-attest`. It exists so that two implementations must agree: its tests run
-every shared vector and compare each verdict with the WebAssembly engine's. Use the WebAssembly
-package where you can; use this where WebAssembly is not allowed.
+every shared vector and compare each verdict with the WebAssembly engine's.
+
+One exception: `verify` and `inspect` calls containing `evidence.tpm` or `policy.tpm` run in
+full on the Rust engine (§10.2). The JavaScript package loads a local ESM chunk embedding the
+committed module and byte ABI. It passes the original JSON call, including host time, roots,
+registered providers and collateral, and returns the core's answer without merging checks.
+If WebAssembly cannot run, the result is `verifier_unavailable` without collateral needs;
+there is no fallback that drops TPM. Calls without these fields still run without WebAssembly.
 
 ### 10.5 Router: HTTP API and collateral cache
 
@@ -927,8 +968,9 @@ Not checked, written down rather than hidden:
 - **What a workload digest rests on.** The engine checks that the guest is pinned, not that the
   pinned measurements cover the disk its layers come from (§8.3).
 - **Google Cloud, Phala Cloud, Tank, sandbox and browser-tee evidence** in the vectors is genuine evidence
-  of the same hardware formats recorded elsewhere, or synthetic. None was captured on those
-  platforms yet.
+  of the same hardware formats recorded elsewhere, or synthetic. Separately, live GCP C3 and
+  N2D browser-tee v023 guests passed native workload/v1 verification. The TPM fixture in
+  `rust/core/tests` was captured on N2D.
 - **Nitro freshness** is judged only when the policy sets `max_age_seconds`; the certificate
   validity (about three hours) always is.
 - **Launch endorsements** (Google's signed firmware reference values, AMD ID blocks beyond
@@ -963,8 +1005,8 @@ Not checked, written down rather than hidden:
   shown, which no genuine quote at hand carries.
 - Tampered and malformed cases are derived from both kinds.
 
-354 vectors: `snp.json` 76, `nitro.json` 58, `tdx.json` 31, `bindings.json` 39,
-`providers.json` 44, `workload.json` 106. 278 of them demand an answer other than `ok`.
+357 vectors: `snp.json` 76, `nitro.json` 58, `tdx.json` 31, `bindings.json` 39,
+`providers.json` 44, `workload.json` 109. 279 of them demand an answer other than `ok`.
 
 Expectations are written by hand in `js/e2e/universal-vectors.ts` and the generator refuses to
 write a file when the engine disagrees with one. Every implementation runs every vector:

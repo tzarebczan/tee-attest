@@ -114,8 +114,8 @@ export function adviseVerdict({ verdict, collateral, request, fetches = true }) 
           ? "Genuine hardware, but not shown to run the pinned workload. Do not replace the expected digest or the manifest with what the endpoint reports: a person who can review that workload decides. If evidence.workload_digest was left out, pass the digest the endpoint answered with."
           : "Treat this endpoint as untrusted. If the evidence may be stale, fetch new evidence with a new nonce of your own and verify again.";
   } else if (!safe) {
-    summary = `${NOT_VERIFIED}. ${what}: every check passed, but under custom trust anchors that this server's operator set in place of the hardware vendor's roots. That is a result for tests or a private PKI and proves nothing about a vendor's hardware.`;
-    nextStep = "Verify against a server that runs with the vendors' production roots before sending secrets.";
+    summary = `${NOT_VERIFIED}. ${what}: every check passed, but under custom trust anchors. These can come from server configuration or the caller’s TPM policy. This is not a production verdict.`;
+    nextStep = "Have the owner review both the server roots and the TPM policy. Do not remove pins or send secrets on this verdict.";
   } else {
     summary = `${VERIFIED}. ${what}, binding ${clean(typeof verdict.binding === "string" ? verdict.binding : "rule", 40)}: every required check passed under the hardware vendor's production roots.`;
     lines.push(`Checks passed: ${checks.filter((check) => check.ok).map((check) => clean(check.name, 40)).join(", ")}.`);

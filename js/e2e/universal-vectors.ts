@@ -17,7 +17,7 @@ import * as tls from "node:tls";
 import {
   amdAuthorities, ascii, base64, cat, cbor, certTable, certificate, channelV1, coseSign1, filled, GUID, hex, name, nitroAuthorities, nitroDocument, nitroLeaf, nitroPayload, nitroPcrs,
   pem, sha256, sha512, SNP_POLICY, snpReportBody, snpSign, spkiSha256, tcbBytes, unhex, unknownCriticalExtension, vcekCertificate, vlekCertificate, caExtensions,
-  dstackEventLog, dstackRtmr3, intelShapedAuthorities, pssAlgorithm, signatureAlgorithm, TD,
+  dstackEventLog, dstackRtmr3, intelShapedAuthorities, pssAlgorithm, signatureAlgorithm, TD, tpmBoot,
   type CborValue, type DstackEvent, type NitroFields, type Product, type SnpReportFields, type Tcb,
 } from "./synthetic.ts";
 
@@ -26,7 +26,7 @@ const real = (file: string) => readFileSync(new URL(`real/${file}`, dir), "utf8"
 
 // ---------- the engine under test ----------
 
-const wasm = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(new URL("../../wasm/target/wasm32-unknown-unknown/release/tee_attest_wasm.wasm", import.meta.url))), {}).exports as unknown as {
+const wasm = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(new URL("../../wasm/pkg/tee_attest.wasm", import.meta.url))), {}).exports as unknown as {
   memory: WebAssembly.Memory;
   tee_attest_alloc(length: number): number;
   tee_attest_free(pointer: number, length: number): void;
@@ -2291,6 +2291,59 @@ const nearCase = (role: string) => liveNear.cases.find((c: any) => c.role === ro
   vector({ name: "rule-with-workload-digest", description: "A rule given as data that commits to the nonce and the workload digest.", request: request({ provider: "custom", binding: rule, evidence: ruled, expect: { nonce: hex(nonce), workload_digest: digest } }), host: snpHost, expect: { result: "ok", binding: "rule", workload_digest: digest, checks: checks(RULE) } });
   vector({ name: "rule-with-workload-digest-only", description: "A workload digest is no nonce: a rule of it alone binds the evidence to nobody.", request: request({ provider: "custom", binding: { hash: "sha256", parts: [{ expect: "workload_digest" }] }, expect: { workload_digest: digest } }), host: snpHost, expect: { result: "unsupported_request" } });
   vector({ name: "rule-with-workload-digest-of-another-length", description: "A workload digest is 32 bytes.", request: request({ provider: "custom", binding: { hash: "sha256", parts: [{ expect: "nonce" }, { expect: "workload_digest", bytes: 20 }] }, expect: { nonce: hex(nonce), workload_digest: digest } }), host: snpHost, expect: { result: "unsupported_request" } });
+
+  // ----- measured boot -----
+  const boot = tpmBoot(snpGood, validity);
+  vector({
+    name: "browser-tee-snp-tpm",
+    description: "A pinned AK signs the report hash and PCR 4. The TCG2 log replays to that PCR and contains the expected boot digest.",
+    request: request({ evidence: { ...snp(snpGood), tpm: boot.evidence }, policy: { ...SNP_PIN, workload_manifest: manifest, tpm: boot.policy } }),
+    host: snpHost,
+    expect: {
+      result: "ok", hardware: "sev-snp", binding: "workload/v1", trust_anchors: "custom", workload_digest: digest, checks: checks(`${SNP} tpm`),
+      facts: { tpm: {
+        verified: true, trust_anchor: "pinned-ak", ak_subject_cn: "Synthetic TPM AK", ak_spki_sha256: boot.policy.ak_spki_sha256,
+        event_log_verified: true, event_count: 1, pcr4_boot_digests: [boot.policy.expected_pcr4_boot_digest], pcrs: boot.policy.pcrs,
+      } },
+    },
+  });
+  vector({
+    name: "browser-tee-snp-tpm-missing",
+    description: "A PCR pin requires a quote even without required: true. A verified SNP workload alone cannot satisfy it.",
+    request: request({ policy: { ...SNP_PIN, tpm: { pcrs: boot.policy.pcrs } } }),
+    host: snpHost,
+    expect: { result: "attestation_rejected", checks: checks(`${SNP} tpm`, { fail: ["tpm"] }) },
+  });
+  const badSignature = Buffer.from(boot.evidence.signature, "base64");
+  badSignature[badSignature.length - 1] = badSignature[badSignature.length - 1]! ^ 1;
+  const failTpm = { result: "attestation_rejected", checks: checks(`${SNP} tpm`, { fail: ["tpm"] }) } as const;
+  for (const [name, description, policy, quote] of [
+    ["ak-only", "An AK pin by itself requires the quote.", { ak_spki_sha256: boot.policy.ak_spki_sha256 }, undefined],
+    ["root-only", "A private root by itself requires the quote.", { root_ca_pem: "test" }, undefined],
+    ["event-only", "An event digest without a reviewed final PCR 4 value does not establish the boot chain.", { ...boot.policy, pcrs: {} }, boot.evidence],
+    ["two-anchors", "Direct AK and CA pin modes are mutually exclusive.", { ...boot.policy, root_ca_pem: "test" }, boot.evidence],
+    ["bad-signature", "A correctly encoded signature with a changed scalar does not authenticate the quote.", boot.policy, { ...boot.evidence, signature: badSignature.toString("base64") }],
+  ] as const) {
+    vector({ name: `browser-tee-snp-tpm-${name}`, description,
+      request: request({ evidence: { ...snp(snpGood), tpm: quote }, policy: { ...SNP_PIN, tpm: policy } }),
+      host: snpHost, expect: failTpm });
+  }
+  for (const field of ["ak_spki_sha256", "root_ca_pem", "expected_pcr4_boot_digest"]) {
+    vector({ name: `browser-tee-snp-tpm-null-${field}`, description: `An explicit null cannot remove ${field}.`,
+      request: request({ policy: { ...SNP_PIN, tpm: { [field]: null } } }),
+      host: snpHost, expect: { result: "unsupported_request" } });
+  }
+  const ukiQuote = intelShaped.quote([[TD.reportData, bound], [TD.rtmr2, filled(48, 0)]]);
+  vector({
+    name: "browser-tee-tdx-uki",
+    description: "Direct UKI boot: the signed RTMR2 is all zero, explicitly pinned, with the UKI exception enabled.",
+    request: request({
+      evidence: tdx(ukiQuote), collateral: { tdx: intelShaped.collateral },
+      policy: { measurements: { allow: [{ ...tdxRule, rtmr2: zero }] }, tdx: { allow_zero_rtmr2_uki: true }, workload_manifest: manifest },
+    }),
+    host: tdxHost,
+    expect: { result: "ok", hardware: "tdx", binding: "workload/v1", trust_anchors: "custom", workload_digest: digest, checks: checks(TDX), measurements: { rtmr2: zero } },
+  });
 }
 
 // ---------- write ----------

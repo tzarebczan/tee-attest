@@ -6,7 +6,7 @@ export type Hex = string;
 
 export type CheckName =
   | "quote" | "tcb" | "no-debug" | "guest-policy" | "nonce" | "report-data" | "channel-binding" | "signer-binding" | "key-binding"
-  | "tls-observed" | "workload" | "freshness" | "rtmr3" | "compose" | "gpu" | "tpm" | "measurements";
+  | "tls-observed" | "workload" | "freshness" | "rtmr3" | "compose" | "gpu" | "measurements" | "tpm";
 
 export interface Check {
   name: CheckName;
@@ -58,12 +58,13 @@ export interface Tpm2Evidence {
   event_log?: string;
 }
 
+/** Either trust selector requires TPM evidence. Do not combine the two. */
 export interface TpmPolicy {
   /** Require a valid TPM 2.0 quote bound to `SHA-256(hardware_report_bytes)`. */
   required?: boolean;
-  /** Expected SHA-256 PCR values (`{ "0": "<64-hex>", "4": "<64-hex>" }`). Implies `required`. */
+  /** Expected SHA-256 PCR values (`{ "4": "<64-hex>" }`). A nonempty map implies `required`. */
   pcrs?: Record<string, Hex>;
-  /** Expected SHA-256 Authenticode digest present in PCR 4 (`EV_EFI_BOOT_SERVICES_APPLICATION`). */
+  /** Expected PCR 4 boot event digest. Requires the final pcrs["4"] pin as well. */
   expected_pcr4_boot_digest?: Hex;
   /** Require the TCG2 event log to be present and replay cleanly against every quoted PCR. */
   require_event_log?: boolean;

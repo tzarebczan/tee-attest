@@ -412,6 +412,34 @@ export function version() {
         },
     };
 }
+// Inspect the same JSON we send to Rust, before the non-TPM readers reject the new fields.
+// serde also reads structs as positional arrays; account for both representations.
+function routeCall(value) {
+    const field = (object, name, index) => object instanceof Map ? object.get(name) : Array.isArray(object) ? object[index] : undefined;
+    const request = field(value, "request", 0);
+    const policy = field(request, "policy", 3);
+    const evidence = field(request, "evidence", 1);
+    if (field(policy, "tpm", 7) !== undefined || field(evidence, "tpm", 6) !== undefined) {
+        const provider = field(request, "provider", 0);
+        return { delegate: true, provider: typeof provider === "string" ? provider : "" };
+    }
+    return { delegate: false, ...readCall(value) };
+}
+let tpmEngine;
+async function callWithTpm(op, text, provider) {
+    try {
+        tpmEngine ??= import("../../embedded/tpm.js").then(({ load }) => load());
+        const engine = await tpmEngine;
+        // No host defaults here: forward the original bytes (including now, anchors, providers,
+        // collateral and the entire policy). Use the complete verdict, not a merged set of checks.
+        return JSON.parse(engine.callBytes(op, new TextEncoder().encode(text)));
+    }
+    catch {
+        tpmEngine = undefined;
+        const error = VerifyError.unavailable("the embedded WebAssembly engine for TPM verification is unavailable", []);
+        return op === "verify" ? failed(provider, error) : { error: errorInfo(error) };
+    }
+}
 /**
  * The JSON interface every surface shares (UNIVERSAL §10): `op` is `verify`, `inspect`,
  * `providers`, `tls13_exporter`, `workload_digest` or `version`, and `text` is the call as JSON text. A call that
@@ -419,16 +447,15 @@ export function version() {
  */
 export async function callText(op, text) {
     switch (op) {
-        case "verify": {
-            const parsed = read(text, readCall);
-            if ("why" in parsed)
-                return failed("", unparsed(parsed.why));
-            return verifyRequest(parsed.value.request, parsed.value.host);
-        }
+        case "verify":
         case "inspect": {
-            const parsed = read(text, readCall);
+            const parsed = read(text, routeCall);
             if ("why" in parsed)
-                return { error: errorInfo(unparsed(parsed.why)) };
+                return op === "verify" ? failed("", unparsed(parsed.why)) : { error: errorInfo(unparsed(parsed.why)) };
+            if (parsed.value.delegate)
+                return callWithTpm(op, text, parsed.value.provider);
+            if (op === "verify")
+                return verifyRequest(parsed.value.request, parsed.value.host);
             try {
                 return inspectRequest(parsed.value.request, parsed.value.host);
             }

@@ -407,7 +407,7 @@ impl GuestPin {
                 let hex = value.strip_prefix("0x").unwrap_or(value);
                 if allow_zero_rtmr2_uki && self.hardware == "tdx" && *name == "rtmr2" {
                     // Must still be explicitly present so a non-zero rtmr2 from a two-stage boot fails.
-                    !hex.is_empty()
+                    hex.len() == 96 && hex.bytes().all(|b| b.is_ascii_hexdigit())
                 } else {
                     hex.bytes().any(|b| b != b'0')
                 }
@@ -552,7 +552,7 @@ pub struct Verdict {
     /// The report-data rule that was applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding: Option<&'static str>,
-    /// `production`, or `custom` when the host replaced the roots for this hardware.
+    /// `production`, or `custom` for host root overrides or a verified custom TPM anchor.
     pub trust_anchors: &'static str,
     pub checks: Vec<Check>,
     /// What the hardware reported. Meaningful only when `quote` passed.

@@ -183,6 +183,21 @@ impl Cert {
         Some(constraints.path_len_constraint)
     }
 
+    /// An attestation key is an end entity, never a certificate issuer.
+    pub fn permits_attestation(&self) -> bool {
+        let tbs = self.cert.tbs_certificate();
+        match tbs.get_extension::<BasicConstraints>() {
+            Ok(None) => {}
+            Ok(Some((_, bc))) if !bc.ca && bc.path_len_constraint.is_none() => {}
+            _ => return false,
+        }
+        match tbs.get_extension::<KeyUsage>() {
+            Ok(None) => true,
+            Ok(Some((_, usage))) => usage.0.contains(KeyUsages::DigitalSignature) && !usage.0.contains(KeyUsages::KeyCertSign),
+            Err(_) => false,
+        }
+    }
+
     /// RFC 5280 §4.2: a certificate with a critical extension the verifier does not process
     /// must be rejected. The two processed here are basicConstraints and keyUsage.
     pub fn unknown_critical_extension(&self) -> Option<String> {

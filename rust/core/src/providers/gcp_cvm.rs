@@ -21,7 +21,7 @@ impl ProviderAdapter for GcpCvm {
             evidence: "{ tdx: { quote } } with configfs-tsm's outblob, or { snp: { report, cert_table } } with outblob and auxblob, and workload_digest for the workload/v1 binding".into(),
             bindings: kinds(&OFFERED),
             gaps: vec![
-                "Checked with a genuine AMD Milan report and a genuine TDX quote of the same formats, not with evidence captured on Google Cloud.".into(),
+                "Live checks cover Google Cloud C3 TDX and N2D SEV-SNP, not all machine types or guest images.".into(),
                 "Google's signed firmware reference values (the launch endorsement for MRTD / MEASUREMENT) are not read: pin the measurement with an allow rule.".into(),
                 "The go-tpm-tools protobuf vTPM wrapper is not read; pass the TEE report directly with optional evidence.tpm (raw TPM2_Quote + AK cert + TCG2 event log) verified via policy.tpm.".into(),
                 "A stock image extends no RTMR3 events, so nothing below the firmware and kernel measurements says which workload runs.".into(),
