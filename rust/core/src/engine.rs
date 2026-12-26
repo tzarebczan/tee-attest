@@ -194,7 +194,7 @@ fn judge(adapter: &dyn ProviderAdapter, request: &Request, host: &Host) -> Resul
                             "pcrs": pcrs_json,
                         }),
                     );
-                    if verified.trust_anchor == "custom" {
+                    if verified.trust_anchor != "gcp-shielded-vm" {
                         verdict.trust_anchors = "custom";
                     }
                     let ev_note = if verified.event_log_verified {

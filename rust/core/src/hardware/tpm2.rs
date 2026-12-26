@@ -46,7 +46,7 @@ pub struct Tpm2Evidence {
     /// Quoted SHA-256 PCR values: `{ "0": "<64-hex>", "4": "<64-hex>", ... }`.
     pub pcrs: BTreeMap<String, String>,
     /// Optional base64 TCG2 crypto-agile event log (`/sys/kernel/security/tpm0/binary_bios_measurements`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::model::present")]
     pub event_log: Option<String>,
 }
 
@@ -61,22 +61,23 @@ pub struct TpmPolicy {
     #[serde(default)]
     pub pcrs: BTreeMap<String, String>,
     /// Expected SHA-256 Authenticode digest present in PCR 4 (`EV_EFI_BOOT_SERVICES_APPLICATION`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::model::present")]
     pub expected_pcr4_boot_digest: Option<String>,
     /// Require the TCG2 event log to be present and replay cleanly against every quoted PCR.
     #[serde(default)]
     pub require_event_log: bool,
     /// Custom bare-metal/private TPM EK/AK root CA (PEM). Defaults to embedded GCP EK/AK Root CA.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::model::present")]
     pub root_ca_pem: Option<String>,
     /// Optional direct pin of the AK SubjectPublicKeyInfo SHA-256 (64 lowercase hex), for bare-metal TPMs.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::model::present")]
     pub ak_spki_sha256: Option<String>,
 }
 
 impl TpmPolicy {
     pub fn is_active(&self) -> bool {
         self.required || !self.pcrs.is_empty() || self.expected_pcr4_boot_digest.is_some() || self.require_event_log
+            || self.ak_spki_sha256.is_some() || self.root_ca_pem.is_some()
     }
 }
 
@@ -172,6 +173,9 @@ fn parse_tpms_attest_quote(message: &[u8]) -> Result<ParsedAttest, String> {
             return Err("invalid sizeofSelect in PCR selection".into());
         }
         let bitmap = c.take(sizeof_select)?;
+        if bitmap.iter().all(|b| *b == 0) || bitmap.get(3).is_some_and(|b| *b != 0) {
+            return Err("each PCR selection must quote registers in 0..23".into());
+        }
         for (byte_idx, byte) in bitmap.iter().enumerate().take(sizeof_select) {
             for bit in 0..8 {
                 if (byte & (1 << bit)) != 0 {
@@ -404,6 +408,12 @@ pub fn verify_tpm2_quote(
     policy: &TpmPolicy,
 ) -> Result<VerifiedTpm2, String> {
     use base64::Engine;
+    if policy.expected_pcr4_boot_digest.is_some() && !policy.pcrs.contains_key("4") {
+        return Err("expected_pcr4_boot_digest requires a reviewed final policy.tpm.pcrs[4] value".into());
+    }
+    if policy.ak_spki_sha256.is_some() && policy.root_ca_pem.is_some() {
+        return Err("choose one TPM trust anchor".into());
+    }
     let b64 = base64::engine::general_purpose::STANDARD;
     let message = b64.decode(evidence.message.trim()).map_err(|_| "evidence.tpm.message is not valid base64".to_string())?;
     let signature = b64.decode(evidence.signature.trim()).map_err(|_| "evidence.tpm.signature is not valid base64".to_string())?;
@@ -525,6 +535,15 @@ pub fn verify_tpm2_quote(
 mod tests {
     use super::*;
     use base64::Engine;
+
+    #[test]
+    fn trust_selectors_require_evidence_and_null_is_not_an_omission() {
+        for name in ["ak_spki_sha256", "root_ca_pem", "expected_pcr4_boot_digest"] {
+            assert!(serde_json::from_value::<TpmPolicy>(serde_json::json!({(name): null})).is_err());
+            let policy: TpmPolicy = serde_json::from_value(serde_json::json!({(name): "pin"})).unwrap();
+            assert!(policy.is_active());
+        }
+    }
 
     #[test]
     fn unquoted_boot_events_are_not_reported() {

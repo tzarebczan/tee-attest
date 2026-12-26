@@ -57,13 +57,13 @@ export interface Tpm2Evidence {
     /** Optional base64 TCG2 crypto-agile event log (`binary_bios_measurements`). */
     event_log?: string;
 }
-/** A trust selector alone (root_ca_pem or ak_spki_sha256) does not require TPM evidence. */
+/** Either trust selector requires TPM evidence. Do not combine the two. */
 export interface TpmPolicy {
     /** Require a valid TPM 2.0 quote bound to `SHA-256(hardware_report_bytes)`. */
     required?: boolean;
     /** Expected SHA-256 PCR values (`{ "4": "<64-hex>" }`). A nonempty map implies `required`. */
     pcrs?: Record<string, Hex>;
-    /** Expected PCR 4 boot event digest. Also pin pcrs["4"] to require that PCR to be quoted. */
+    /** Expected PCR 4 boot event digest. Requires the final pcrs["4"] pin as well. */
     expected_pcr4_boot_digest?: Hex;
     /** Require the TCG2 event log to be present and replay cleanly against every quoted PCR. */
     require_event_log?: boolean;

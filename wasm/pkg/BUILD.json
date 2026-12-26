@@ -1,9 +1,9 @@
 {
   "file": "tee_attest.wasm",
-  "bytes": 1100811,
-  "gzip_bytes": 393806,
-  "brotli_bytes": 299062,
-  "sha256": "57cf5db0d3114c1da77f78afc503a4590add3e2f89526e3a1672e20abb47df43",
+  "bytes": 1101525,
+  "gzip_bytes": 394149,
+  "brotli_bytes": 299730,
+  "sha256": "ed1e57d29542fc67119bbc50b2c5147ed20d2b8a0826c884805a5b926e443ef6",
   "target": "wasm32-unknown-unknown",
   "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
   "imports": 0,

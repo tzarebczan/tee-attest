@@ -34,10 +34,13 @@ fn real_gcp_n2d_sev_snp_tpm2_quote_verifies_end_to_end() {
         require_event_log: true,
         ak_spki_sha256: Some(verified.ak_spki_sha256.clone()),
         expected_pcr4_boot_digest: Some(verified.pcr4_boot_digests[0].clone()),
+        pcrs: ev.pcrs.clone(),
         ..Default::default()
     };
     let bm = verify_tpm2_quote(&ev, REPORT_BYTES, NOW_UNIX_S, &bare_metal_policy).expect("bare-metal pinned AK passes");
     assert_eq!(bm.trust_anchor, "pinned-ak");
+    let event_only = TpmPolicy { pcrs: Default::default(), ..bare_metal_policy.clone() };
+    assert!(verify_tpm2_quote(&ev, REPORT_BYTES, NOW_UNIX_S, &event_only).is_err());
 
     // Wrong report binding must fail closed (anti-splice).
     assert!(verify_tpm2_quote(&ev, b"different-snp-report", NOW_UNIX_S, &policy).is_err());

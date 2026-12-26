@@ -687,9 +687,9 @@ quoted decimal indices to 64 hex digits (SHA-256, no `0x`).
 The engine runs `tpm` after `measurements` whenever a quote is supplied or the policy requires
 one. `required: true`, a nonempty `pcrs`, `require_event_log: true` or an
 `expected_pcr4_boot_digest` each requires a quote. Missing required evidence fails `tpm`.
-**`ak_spki_sha256` and `root_ca_pem` select trust only.** Neither requires evidence by itself.
-With only a selector and no quote, there is no `tpm` check or `facts.tpm`, even if the overall
-verdict is `ok`. Use `required: true` when relying on a TPM. A supplied quote is never optional:
+Either trust selector also requires a quote. `ak_spki_sha256` and `root_ca_pem` are mutually
+exclusive and mark a successful verdict as using custom trust. Null pins are invalid.
+A supplied quote is never optional:
 
 - `TPMS_ATTEST.qualifying_data` must equal `SHA-256(hardware_report_bytes)` (anti-splice binding).
 - `TPMT_SIGNATURE` (ECDSA P-256/SHA-256 or RSASSA/SHA-256) must verify under the AK certificate.
@@ -708,7 +708,10 @@ A passing check supplies `facts.tpm` with `verified: true`, `trust_anchor`, `ak_
 `ak_spki_sha256`, the quoted `pcrs`, `event_log_verified`, `event_count` and `pcr4_boot_digests`.
 Only **quoted** PCRs are authenticated by replay. `expected_pcr4_boot_digest` requires a matching log
 entry and PCR 4 in the quote. The engine reports no PCR 4 digests for an unquoted PCR 4.
-To rely on the boot event, also set `policy.tpm.pcrs["4"]` to a reviewed final PCR value.
+A boot digest requires a reviewed final `policy.tpm.pcrs["4"]` pin. Event labels by themselves
+are unauthenticated. Every selection must include at least one PCR in 0..23. Even a pinned AK
+must be a valid signing end entity without unsupported critical extensions. This is not an AK
+revocation service or independent proof that the TPM and TEE are co-located.
 An unquoted log entry is not proof of measured boot. `inspect` verifies none of this.
 
 ## 9. Layer 3: provider adapters

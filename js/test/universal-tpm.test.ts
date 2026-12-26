@@ -54,9 +54,9 @@ it("never treats a trust selector as proof of a quote, or accepts evidence witho
     request.policy!.tpm = selector;
     const answer = await verify(request, host);
     expect(answer).toStrictEqual(wasm.verify(request, host));
-    expect(answer.ok).toBe(true);
+    expect(answer.ok).toBe(false);
     expect(answer.facts).not.toHaveProperty("tpm");
-    expect(answer.checks.some((c) => c.name === "tpm")).toBe(false);
+    expect(answer.checks.at(-1)).toMatchObject({ name: "tpm", ok: false });
   }
   for (const policy of [{ required: true }, { require_event_log: true }, { expected_pcr4_boot_digest: wrong }, { pcrs: { "4": wrong } }]) {
     request.policy!.tpm = policy;
@@ -69,12 +69,14 @@ it("never treats a trust selector as proof of a quote, or accepts evidence witho
   expect(answer.checks.at(-1)).toMatchObject({ name: "tpm", ok: false, optional: false });
 });
 
-for (const mutation of ["AK", "PCR", "UKI digest", "event log", "signature", "report binding"]) {
+for (const mutation of ["no final PCR4", "conflicting anchors", "AK", "PCR", "UKI digest", "event log", "signature", "report binding"]) {
   it(`rejects a different ${mutation} without publishing verified TPM facts or a workload digest`, async () => {
     const { request, host } = fixture();
     const tpm = request.evidence.tpm!;
     const policy = request.policy!.tpm!;
     switch (mutation) {
+      case "no final PCR4": delete policy.pcrs; break;
+      case "conflicting anchors": policy.root_ca_pem = "invalid"; break;
       case "AK": policy.ak_spki_sha256 = wrong; break;
       case "PCR": policy.pcrs!["4"] = wrong; break;
       case "UKI digest": policy.expected_pcr4_boot_digest = wrong; break;
@@ -97,7 +99,7 @@ for (const mutation of ["AK", "PCR", "UKI digest", "event log", "signature", "re
 
 it("rejects lossy, unknown and optional TPM fields before they could weaken a policy", async () => {
   const { request, host } = fixture();
-  for (const tpm of [{ required: undefined }, { requred: true }]) {
+  for (const tpm of [{ required: undefined }, { requred: true }, { ak_spki_sha256: null }, { root_ca_pem: null }, { expected_pcr4_boot_digest: null }]) {
     const input = { request: { ...request, policy: { ...request.policy, tpm } }, host };
     expect(await call("verify", input)).toMatchObject({ ok: false, result: "unsupported_request" });
     expect(await call("inspect", input)).toMatchObject({ error: { code: "unsupported_request" } });

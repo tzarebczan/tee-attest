@@ -163,9 +163,9 @@ blocks WebAssembly, these calls fail with `verifier_unavailable`; other calls st
 Rebuild this chunk after changing `wasm/pkg/` or `wasm/js/abi.js` with `node js/build-tpm.mjs`
 from the repository root. `pnpm check` checks the committed chunk against those inputs.
 
-Set `policy.tpm.required: true` to require a quote. `ak_spki_sha256` or `root_ca_pem` alone
-select trust, not presence. Check for a passing `tpm` check and `facts.tpm.verified` before
-relying on measured boot. With `expected_pcr4_boot_digest`, also pin `policy.tpm.pcrs["4"]`
+Set `policy.tpm.required: true` to require a quote. `ak_spki_sha256` or `root_ca_pem` also
+requires a quote. Use one trust selector at most. Check for a passing `tpm` check and `facts.tpm.verified` before
+relying on measured boot. With `expected_pcr4_boot_digest`, you must pin `policy.tpm.pcrs["4"]`
 to a reviewed final value: replay authenticates only the PCRs actually quoted.
 
 ## Adding a provider
