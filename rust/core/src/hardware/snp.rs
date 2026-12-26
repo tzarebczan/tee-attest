@@ -15,7 +15,7 @@ use super::{Details, HardwareError, HardwareEvidence, HardwareFacts, HardwareVer
 use crate::model::SnpTcb;
 use crate::trust::Host;
 use crate::x509::{Cert, PublicKey, der_small_integer, der_text, verify_p384_raw};
-use der::oid::ObjectIdentifier;
+use der::{Decode, asn1::Ia5StringRef, oid::ObjectIdentifier};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -433,6 +433,16 @@ impl HardwareVerifier for Snp {
 
         let mut facts = summary(&report, Some(&chain.product));
         facts.insert("signer".into(), json!(signer.as_str()));
+        // AMD 58369, table 9. Only the leaf that verified this report names the CSP.
+        if signer == Signer::Vlek {
+            let id = chain
+                .leaf
+                .extension(&OID_CSP_ID)
+                .and_then(|value| Ia5StringRef::from_der(value).ok())
+                .filter(|id| !id.as_str().is_empty())
+                .ok_or_else(|| rejected("the VLEK certificate has no readable CSP ID".into()))?;
+            facts.insert("csp_id".into(), json!(id.as_str()));
+        }
         if let Some(name) = chain.leaf.extension(&OID_PRODUCT_NAME).and_then(der_text) {
             facts.insert("product_name".into(), json!(name));
         }

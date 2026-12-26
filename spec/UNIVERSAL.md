@@ -251,7 +251,10 @@ from the certificates, never from a label or a table GUID.
 Facts: `version`, `guest_svn`, `policy`, `policy_flags`, `vmpl`, `platform_info`,
 `report_data`, `measurement`, `host_data`, `id_key_digest`, `author_key_digest`, `family_id`,
 `image_id`, `report_id`, `report_id_ma`, `chip_id`, `product`, `product_name`, `signer`, the
-four TCBs, `cpuid`.
+four TCBs, `cpuid`. For VLEK reports the verified leaf's `csp_id` is a required, nonempty
+IA5String (OID `1.3.6.1.4.1.3704.1.5`, [AMD 58369 §3.1](https://docs.amd.com/api/khub/documents/xQu~JcgP~f6ls6rVySZs3w/content#page=13)).
+The engine exposes it in `facts.csp_id` after the quote passes. It is absent on VCEK and
+from unverified inspection. It identifies the provider's signing domain only.
 
 Not checked: AMD's certificate revocation list for the intermediate (§11).
 
@@ -277,6 +280,10 @@ lives about three hours: a verdict is for the host's time, not the document's.
 
 Facts: `module_id`, `digest`, `timestamp_ms`, `pcrs`, `public_key`, `user_data`, `nonce`.
 Debug: PCR0 all zero (a debug-mode enclave, whose parent instance can read its console).
+
+[NitroTPM documents](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nitrotpm-attestation-document-validate.html)
+share the commercial AWS root. Their `nitrotpm_pcrs` describe an EC2 instance. The Nitro
+enclave parser rejects that field even if the document also carries `pcrs`.
 
 ### 4.4 Collateral
 
@@ -717,6 +724,34 @@ must be a valid signing end entity without unsupported critical extensions. This
 revocation service or independent proof that the TPM and TEE are co-located.
 An unquoted log entry is not proof of measured boot. `inspect` verifies none of this.
 
+### 8.5 browser-tee on AWS
+
+Select `provider: "browser-tee"` and require `workload/v1` (§8.3). The caller supplies a fresh
+`expect.nonce`, its own TLS connection's `expect.tls_exporter`, the session's
+`expect.public_key` and a reviewed `expect.workload_digest`. Require a passing verdict,
+production trust anchors and the hardware selected before connecting. Do not retry with a
+weaker binding. The following AWS browser paths have offline coverage only.
+
+- **[EC2 SEV-SNP](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/snp-attestation.html).**
+  Supply `evidence.snp.report`, `evidence.snp.cert_table` (or `certs`) and
+  `evidence.workload_digest`. The binding goes in `REPORT_DATA`. For shared tenancy require
+  `policy.snp.allowed_signers: ["vlek"]`. Obtain the VLEK with the evidence. The ASVK and ARK
+  may be supplied as `collateral.snp_certs`. Check `facts.csp_id` against an independently
+  reviewed exact value before attributing the signer to AWS. There is no built-in mapping to
+  AWS, an account, a Region or an instance. Dedicated Hosts use VCEK and need a separate policy.
+  A launch pin that covers only the firmware leaves the operating system and browser unverified.
+  Require a trusted measured boot path through the kernel, command line and root filesystem
+  before trusting the digest. With §8.4, set `policy.tpm.required` and pin the boot measurements.
+  The synthetic test AK demonstrates the binding only. It supplies no AWS boot trust anchor.
+- **[Nitro Enclaves](https://docs.aws.amazon.com/enclaves/latest/user/set-up-attestation.html).**
+  Supply `evidence.nitro.document` and `evidence.workload_digest`. The Nitro Security Module
+  (NSM) must sign the full 64-byte binding in `user_data`. Pin reviewed PCR0, PCR1 and PCR2
+  in one allow rule and set `policy.max_age_seconds`. A genuine NSM document with only
+  a nonce cannot establish the browser session. The checks reject a debug image.
+  [Confidential Nitro Sandboxes](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/nitro-sandboxes-attestation.html)
+  also use NSM but have different PCR0 inputs. Keep their pins separate and have the measured
+  initrd verify any filesystem it mounts. There is no live sandbox fixture here.
+
 ## 9. Layer 3: provider adapters
 
 An adapter is one file with one job: read a provider's evidence into a bundle. It declares
@@ -896,6 +931,8 @@ or a trust anchor. The router has no authentication or request rate limit of its
 
 On request the router signs its verdict: a compact JWS (EdDSA, Ed25519) over the result, the
 check outcomes, the measurements, the verified workload digest (`null` when none was), the expected values and hashes of the evidence and request.
+Passing VLEK receipts also sign `csp_id` separately from measurements. If a caller requires
+that identity, it must reject a missing or unexpected value in the signed payload.
 A receipt is the **router's** statement. Relying on one means trusting whoever runs that
 router and holds its key; to trust nobody, verify locally. A receipt for a rejected verdict is
 signed too, and says `ok: false`.
@@ -1005,8 +1042,8 @@ Not checked, written down rather than hidden:
   shown, which no genuine quote at hand carries.
 - Tampered and malformed cases are derived from both kinds.
 
-357 vectors: `snp.json` 76, `nitro.json` 58, `tdx.json` 31, `bindings.json` 39,
-`providers.json` 44, `workload.json` 109. 279 of them demand an answer other than `ok`.
+380 vectors: `snp.json` 76, `nitro.json` 58, `tdx.json` 31, `bindings.json` 39,
+`providers.json` 44, `workload.json` 132. 300 of them demand an answer other than `ok`.
 
 Expectations are written by hand in `js/e2e/universal-vectors.ts` and the generator refuses to
 write a file when the engine disagrees with one. Every implementation runs every vector:

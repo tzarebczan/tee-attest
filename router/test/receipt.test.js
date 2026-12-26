@@ -255,6 +255,32 @@ test("the verified workload digest is in the receipt, and one that was not verif
   }
 });
 
+test("only a passing VLEK receipt carries the signed CSP ID, separately from the image pins", async () => {
+  const key = await generateReceiptKey();
+  for (const name of ["browser-tee-aws-vlek", "browser-tee-aws-vlek-firmware-only", "browser-tee-aws-nsm", "browser-tee-snp"]) {
+    const { request, host: { now, ...host } } = vector("workload.json", name);
+    const router = createRouter({ engine, host, now: () => now, receipts: key });
+    const { body } = await call(router, "/v1/verify", { request, receipt: true });
+    const payload = await verifyReceipt(body.receipt, key.publicJwk, { now, request });
+    assert.equal(payload.ok, name !== "browser-tee-aws-vlek-firmware-only", name);
+    assert.equal(payload.csp_id, name === "browser-tee-aws-vlek" ? "synthetic-csp" : undefined, name);
+    assert.equal(payload.measurements.csp_id, undefined, name);
+  }
+});
+
+test("an unverified or guest-supplied CSP ID never becomes a signed placement claim", async () => {
+  const key = await generateReceiptKey();
+  const { request, host } = vector("workload.json", "browser-tee-aws-vlek");
+  assert.equal(engine.inspect(request, host).summary.csp_id, undefined);
+  request.evidence.snp.csp_id = "claimed-by-guest";
+  const { now, ...fixed } = host;
+  const router = createRouter({ engine, host: fixed, now: () => now, receipts: key });
+  const { body } = await call(router, "/v1/verify", { request, receipt: true });
+  const payload = await verifyReceipt(body.receipt, key.publicJwk, { now, request });
+  assert.equal(payload.result, "evidence_malformed");
+  assert.equal(payload.csp_id, undefined);
+});
+
 test("/v1/providers lists browser-tee", async () => {
   const router = createRouter({ engine });
   const { providers } = (await call(router, "/v1/providers")).body;

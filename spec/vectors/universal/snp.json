@@ -1543,7 +1543,8 @@
      ]
     ],
     "facts": {
-     "signer": "vlek"
+     "signer": "vlek",
+     "csp_id": "synthetic-csp"
     }
    }
   },

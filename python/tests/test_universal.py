@@ -17,7 +17,7 @@ WASM = ROOT / "wasm" / "pkg" / "tee_attest.wasm"
 VECTORS = ROOT / "spec" / "vectors" / "universal"
 
 # Each file and the least number of vectors it must hold, so an emptied file cannot pass.
-VECTOR_FILES = {"snp.json": 74, "nitro.json": 58, "tdx.json": 31, "bindings.json": 39, "providers.json": 42, "workload.json": 106}
+VECTOR_FILES = {"snp.json": 74, "nitro.json": 58, "tdx.json": 31, "bindings.json": 39, "providers.json": 42, "workload.json": 132}
 ERROR_RESULTS = ("evidence_malformed", "unsupported_request", "verifier_unavailable")
 
 # A key that is not there. JSON null is a value and must not be taken for it.

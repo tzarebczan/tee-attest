@@ -77,7 +77,7 @@ adapters (UNIVERSAL §9) and what each has actually been tested with, as of 2026
 | `gcp-cvm` | TDX, SEV-SNP | live Google Cloud N2D and C3 guests | preview |
 | `tank` | TDX, SEV-SNP | synthetic SEV-SNP evidence in the real format; **not** a Tank Machine on real hardware | preview |
 | `sandbox` | TDX, SEV-SNP, Nitro | synthetic evidence bound to real TLS 1.3 connections, including a relay in the middle; **not** a sandbox on real hardware | preview |
-| `browser-tee` | TDX, SEV-SNP, Nitro | live v023 `workload/v1` on GCP C3 TDX and N2D SNP with TPM replay; no live Nitro browser | preview |
+| `browser-tee` | TDX, SEV-SNP, Nitro | live v023 on GCP C3 and N2D with TPM replay. [AWS](UNIVERSAL.md#85-browser-tee-on-aws) has synthetic VLEK and NSM browser cases and a genuine unrelated Nitro document that fails the binding. No live AWS browser. | preview |
 
 Gaps of the engine as a whole (each adapter's own are listed by the `providers` operation):
 

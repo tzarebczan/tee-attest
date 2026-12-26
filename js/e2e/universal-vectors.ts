@@ -398,7 +398,7 @@ const validity = { notBefore: NOW - 30 * DAY, notAfter: NOW + 3650 * DAY };
     description: "A report signed by a VLEK (a cloud provider's key, under AMD's ASVK and the same root).",
     request: request(vlek.evidence),
     host: good.host,
-    expect: { result: "ok", checks: checks(SNP), facts: { signer: "vlek" } },
+    expect: { result: "ok", checks: checks(SNP), facts: { signer: "vlek", csp_id: "synthetic-csp" } },
   });
   vector({
     name: "synthetic-vlek-certificate-missing",
@@ -2073,7 +2073,7 @@ const nearCase = (role: string) => liveNear.cases.find((c: any) => c.role === ro
 {
   const vector = suite(
     "workload.json",
-    "The workload/v1 manifest, its digest and the workload/v1 binding (UNIVERSAL §8.3), for browser-tee and every other provider that takes canonical evidence. Synthetic evidence in the real formats, under roots the vector's host pins; one vector shows the same evidence under the production pins.",
+    "The workload/v1 manifest, its digest and the workload/v1 binding (UNIVERSAL §8.3), for browser-tee and every other provider that takes canonical evidence. Synthetic evidence except for an unrelated genuine Nitro document that must fail the browser binding.",
   );
   const digestOf = (canonical: string) => hex(sha256(ascii(canonical)));
   const [base, runtime, app, profile] = ["01", "02", "03", "04"].map((b) => b.repeat(32)) as [string, string, string, string];
@@ -2343,6 +2343,115 @@ const nearCase = (role: string) => liveNear.cases.find((c: any) => c.role === ro
     }),
     host: tdxHost,
     expect: { result: "ok", hardware: "tdx", binding: "workload/v1", trust_anchors: "custom", workload_digest: digest, checks: checks(TDX), measurements: { rtmr2: zero } },
+  });
+
+  // EC2 shared tenancy: a synthetic VLEK in the guest's configfs auxblob.
+  // AMD supplies the ASVK and ARK separately. The boot check uses a test AK.
+  const milan = amdAuthorities("Milan", validity);
+  const milanHost = { now: NOW, anchors: { amd_ark_spki_sha256: [spkiSha256(milan.ark.publicKey)] } };
+  const vlekReport = (cspId: string) => {
+    const vlek = vlekCertificate(milan.asvk, "Milan", tcb, validity, cspId);
+    const report = snpSign(snpReportBody({
+      version: 3, reportData: bound, tcb: tcbBytes("Milan", tcb), chipId: filled(64, 0), cpuid: [0x19, 0x01, 1], signingKey: 1,
+    }), vlek.key);
+    const snp = { report: base64(report), cert_table: base64(certTable([{ guid: GUID.vlek, data: vlek.der }])) };
+    return { report, evidence: { snp, workload_digest: digest } };
+  };
+  const shared = vlekReport("synthetic-csp");
+  const vlekBoot = tpmBoot(shared.report, validity);
+  const vlekPolicy = { ...SNP_PIN, snp: { allowed_signers: ["vlek"] } };
+  const ec2 = {
+    evidence: shared.evidence, collateral: { snp_certs: [pem(milan.asvk.der), pem(milan.ark.der)] },
+    policy: { ...vlekPolicy, tpm: vlekBoot.policy },
+  };
+  vector({
+    name: "browser-tee-aws-vlek",
+    description: "Synthetic VLEK with the signed CSP ID, workload binding and a separately pinned TPM boot chain.",
+    request: request({ ...ec2, evidence: { ...shared.evidence, tpm: vlekBoot.evidence } }), host: milanHost,
+    expect: { result: "ok", hardware: "sev-snp", binding: "workload/v1", trust_anchors: "custom", workload_digest: digest, checks: checks(`${SNP} tpm`), facts: { signer: "vlek", product: "Milan", csp_id: "synthetic-csp", report_data: hex(bound) } },
+  });
+  vector({
+    name: "browser-tee-aws-vlek-firmware-only",
+    description: "The VLEK signature and launch measurement alone cannot satisfy a required boot quote.",
+    request: request(ec2), host: milanHost, expect: failTpm,
+  });
+  vector({
+    name: "browser-tee-aws-vlek-wrong-signer",
+    description: "A matching VCEK guest cannot satisfy a shared-tenancy VLEK policy.",
+    request: request({ policy: vlekPolicy }), host: snpHost,
+    expect: { result: "attestation_rejected", checks: checks(SNP, { fail: ["guest-policy"] }) },
+  });
+  vector({
+    name: "browser-tee-aws-vlek-invalid-id",
+    description: "An otherwise valid test chain with a non-ASCII CSP ID in the VLEK IA5String.",
+    request: request({ ...ec2, evidence: vlekReport("bad-ë").evidence, policy: vlekPolicy }), host: milanHost,
+    expect: { result: "attestation_rejected", checks: rejectedQuote },
+  });
+
+  // A Nitro document binds the full browser transcript through user_data, not the fields binding.
+  const pcrPins = { pcr0, pcr1: hex(nitroPcrs().get(1)!), pcr2: hex(nitroPcrs().get(2)!) };
+  const nsmPolicy = { measurements: { allow: [pcrPins] }, max_age_seconds: 60 };
+  const nsm = (document: string, overrides: Record<string, unknown> = {}) =>
+    request({ evidence: { nitro: { document }, workload_digest: digest }, policy: nsmPolicy, ...overrides });
+  const nsmChecks = "quote no-debug channel-binding nonce key-binding workload freshness measurements";
+  const document = nitroDoc(bound);
+  vector({
+    name: "browser-tee-aws-nsm",
+    description: "A fresh synthetic NSM document with PCR0, PCR1, PCR2 and the browser workload pinned.",
+    request: nsm(document), host: nitroHost,
+    expect: { result: "ok", hardware: "nitro", binding: "workload/v1", trust_anchors: "custom", workload_digest: digest, checks: checks(nsmChecks), facts: { user_data: hex(bound) } },
+  });
+  for (const field of ["tls_exporter", "nonce", "public_key"] as const) {
+    vector({
+      name: `browser-tee-aws-nsm-other-${field}`, description: `The caller expects a different ${field}.`,
+      request: nsm(document, { expect: { ...pinned, [field]: "ff".repeat(32) } }), host: nitroHost,
+      expect: { result: "attestation_rejected", checks: checks(nsmChecks, { fail: unbound }) },
+    });
+  }
+  vector({
+    name: "browser-tee-aws-nsm-other-workload",
+    description: "The NSM binds the transcript to a workload outside the caller's pin.",
+    request: nsm(document, { expect: { ...pinned, workload_digest: other } }), host: nitroHost,
+    expect: { result: "workload_digest_mismatch", checks: checks(nsmChecks, { fail: ["workload"] }) },
+  });
+  vector({
+    name: "browser-tee-aws-nsm-other-pcr",
+    description: "Two of three pinned PCRs match. All three are required.",
+    request: nsm(document, { policy: { ...nsmPolicy, measurements: { allow: [{ ...pcrPins, pcr2: "ff".repeat(48) }] } } }), host: nitroHost,
+    expect: { result: "measurements_changed", checks: checks(nsmChecks, { fail: ["measurements"] }) },
+  });
+  vector({
+    name: "browser-tee-aws-nsm-stale",
+    description: "The NSM timestamp is too old even though the certificate remains valid.",
+    request: nsm(document), host: { ...nitroHost, now: NOW + 61 },
+    expect: { result: "attestation_rejected", checks: checks(nsmChecks, { fail: ["freshness"] }) },
+  });
+  const nsmFields = { timestampMs: NOW * 1000, certificate: enclave.der, cabundle: authorities.map((x) => x.der), userData: bound };
+  vector({
+    name: "browser-tee-aws-nsm-debug",
+    description: "Debug mode zeros the image PCRs even when a parent instance PCR remains nonzero.",
+    request: nsm(base64(nitroDocument({ ...nsmFields, pcrs: nitroPcrs(true) }, enclave.key))), host: nitroHost,
+    expect: { result: "attestation_rejected", checks: checks(nsmChecks, { fail: ["no-debug", "measurements"] }) },
+  });
+  for (const mixed of [false, true]) {
+    const payload = nitroPayload(nsmFields);
+    payload.set("nitrotpm_pcrs", payload.get("pcrs")!);
+    if (!mixed) payload.delete("pcrs");
+    vector({
+      name: `browser-tee-aws-nitrotpm${mixed ? "-mixed" : ""}`,
+      description: "NitroTPM PCRs cannot identify an NSM workload, even beside an enclave PCR map.",
+      request: nsm(base64(coseSign1(cbor(payload), enclave.key))), host: nitroHost,
+      expect: { result: "evidence_malformed" },
+    });
+  }
+  const historical = "base64:" + real("nitro-evervault-beta-valid.b64").trim();
+  const { pcrs } = engine("inspect", { request: { provider: "aws-nitro", evidence: { document: historical } }, host: { now: 1 } }).summary;
+  vector({
+    name: "browser-tee-aws-unrelated-real-document",
+    description: "The production-mode Evervault document has the genuine AWS chain and matching measurements but no browser transcript in user_data.",
+    request: nsm(historical, { policy: { measurements: { allow: [{ pcr0: pcrs[0], pcr1: pcrs[1], pcr2: pcrs[2] }] }, max_age_seconds: 60 } }),
+    host: { now: 1665651487 },
+    expect: { result: "attestation_rejected", trust_anchors: "production", checks: checks(nsmChecks, { fail: unbound }) },
   });
 }
 
