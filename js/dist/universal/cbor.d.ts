@@ -29,6 +29,7 @@ export type Cbor = {
 export declare class CborError extends Error {
 }
 export declare function decode(bytes: Uint8Array): Cbor;
+export declare function decodeNitroPayload(bytes: Uint8Array): Cbor;
 /** The value under a text key of a map. */
 export declare function get(map: Cbor, key: string): Cbor | undefined;
 /** The value under an unsigned integer key of a map. */

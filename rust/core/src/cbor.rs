@@ -1,6 +1,6 @@
 //! A strict CBOR decoder for COSE_Sign1 and the Nitro attestation document (RFC 8949).
 //!
-//! Definite lengths only, no floats, no duplicate map keys, no trailing bytes, bounded depth
+//! Definite lengths except the outer Nitro payload map, no floats, no duplicate map keys, no trailing bytes, bounded depth
 //! and item count. What it refuses, a verifier has no reason to accept.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +25,7 @@ struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
     items: usize,
+    nitro_payload: bool,
 }
 
 impl Reader<'_> {
@@ -84,9 +85,15 @@ impl Reader<'_> {
                 Cbor::Array(out)
             }
             5 => {
-                let n = self.length(info)?;
-                let mut out: Vec<(Cbor, Cbor)> = Vec::with_capacity(n.min(64));
-                for _ in 0..n {
+                // Nitro Sandboxes may end the outer payload map with a break.
+                // Only inspect it at a key boundary, never in a string or after a key.
+                let count = if self.nitro_payload && depth == 0 && info == 31 { None } else { Some(self.length(info)?) };
+                let mut out: Vec<(Cbor, Cbor)> = Vec::new();
+                while count.is_none_or(|n| out.len() < n) {
+                    if count.is_none() && self.bytes.get(self.at) == Some(&0xff) {
+                        self.at += 1;
+                        break;
+                    }
                     let key = self.item(depth + 1)?;
                     if out.iter().any(|(k, _)| *k == key) {
                         return Err("duplicate CBOR map key".into());
@@ -112,7 +119,16 @@ impl Reader<'_> {
 
 /// Decode exactly one item spanning all of `bytes`.
 pub fn decode(bytes: &[u8]) -> Result<Cbor, String> {
-    let mut reader = Reader { bytes, at: 0, items: 0 };
+    decode_one(bytes, false)
+}
+
+/// Only the map inside the signed payload may have an indefinite length.
+pub(crate) fn decode_nitro_payload(bytes: &[u8]) -> Result<Cbor, String> {
+    decode_one(bytes, true)
+}
+
+fn decode_one(bytes: &[u8], nitro_payload: bool) -> Result<Cbor, String> {
+    let mut reader = Reader { bytes, at: 0, items: 0, nitro_payload };
     let item = reader.item(0)?;
     if reader.at != bytes.len() {
         return Err("trailing bytes after the CBOR item".into());
@@ -179,6 +195,25 @@ mod tests {
         }
         let deep: Vec<u8> = std::iter::repeat_n(0x81, 20).chain([0x00]).collect();
         assert!(decode(&deep).unwrap_err().contains("deeply"));
+    }
+
+    #[test]
+    fn only_the_nitro_payload_map_may_end_with_a_break() {
+        let signed = [0xbf, 0x01, 0x41, 0xff, 0xff];
+        assert_eq!(decode_nitro_payload(&signed), decode(&[0xa1, 0x01, 0x41, 0xff]));
+        assert!(decode(&signed).is_err());
+        for bad in [
+            &[0xbf, 1, 2][..],
+            &[0xbf, 1, 0xff],
+            &[0xbf, 1, 2, 1, 3, 0xff],
+            &[0xbf, 0xff, 0xff],
+            &[0xbf, 1, 0xbf, 0xff, 0xff],
+            &[0x9f, 0xff],
+            &[0xa1, 1, 0xbf, 0xff],
+            &[0xbf, 1, 0x5f, 0xff, 0xff],
+        ] {
+            assert!(decode_nitro_payload(bad).is_err(), "{bad:02x?}");
+        }
     }
 
     #[test]

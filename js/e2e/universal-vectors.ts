@@ -1033,10 +1033,27 @@ const validity = { notBefore: NOW - 30 * DAY, notAfter: NOW + 3650 * DAY };
     const payload = cbor(nitroPayload(base));
     return cbor([cbor(new Map([[1, -35]])), new Map(), payload, new Uint8Array(64)]);
   })());
-  malformed("indefinite-length", "A payload map of indefinite length: only definite, canonical-size CBOR is read.", (() => {
-    const entries = [...nitroPayload(base)].flatMap(([k, val]) => [cbor(k), cbor(val)]);
-    return coseSign1(cat(new Uint8Array([0xbf]), ...entries, new Uint8Array([0xff])), leaf.key);
-  })());
+  {
+    const payload = nitroPayload(base);
+    const entries = [...payload].flatMap(([k, val]) => [cbor(k), cbor(val)]);
+    const indefinite = cat(Uint8Array.of(0xbf), ...entries, Uint8Array.of(0xff));
+    vector({
+      name: "synthetic-nitro-indefinite-length",
+      description: "Only the outer payload map has indefinite length. The signature covers the complete encoding including the break.",
+      request: req(coseSign1(indefinite, leaf.key), expectAll),
+      host,
+      expect: { result: "ok", hardware: "nitro", trust_anchors: "custom", checks: checks(FIELDS) },
+    });
+    vector({
+      name: "synthetic-nitro-indefinite-reencoded",
+      description: "The signer used a definite map with the same fields. Re-encoding the map invalidates the signature.",
+      request: req(coseSign1(indefinite, leaf.key, { signedPayload: cbor(payload) }), expectAll),
+      host,
+      expect: { result: "attestation_rejected", checks: rejectedQuote },
+    });
+    const nested = cat(Uint8Array.of(0xbf), ...entries, cbor("extra"), Uint8Array.of(0xbf, 0xff, 0xff));
+    malformed("indefinite-nested", "An indefinite map inside an otherwise valid signed payload.", coseSign1(nested, leaf.key));
+  }
   malformed("duplicate-key", "A payload with the nonce field twice: which one a reader takes must not matter.", (() => {
     const entries = [...nitroPayload(base)].flatMap(([k, val]) => [cbor(k), cbor(val)]);
     return coseSign1(cat(new Uint8Array([0xaa]), ...entries, cbor("nonce"), cbor(filled(32, 1))), leaf.key);
