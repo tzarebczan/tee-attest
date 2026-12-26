@@ -552,7 +552,7 @@ pub struct Verdict {
     /// The report-data rule that was applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding: Option<&'static str>,
-    /// `production`, or `custom` when the host replaced the roots for this hardware.
+    /// `production`, or `custom` for host root overrides or a verified custom TPM anchor.
     pub trust_anchors: &'static str,
     pub checks: Vec<Check>,
     /// What the hardware reported. Meaningful only when `quote` passed.

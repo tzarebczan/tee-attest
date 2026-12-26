@@ -87,7 +87,7 @@ Every object is closed: an unknown field anywhere in the request is `unsupported
 A misspelt policy field must not silently become no policy, and `"verified": true` has nowhere
 to go.
 
-A field may be left out; it may not be `null`. Many JSON writers turn an `undefined` into a
+A request or policy field may be left out; it may not be `null`. Provider evidence is parsed separately (§3.1). Many JSON writers turn an `undefined` into a
 missing field and a `NaN` into `null`, and a limit or an expectation that vanished that way
 would be a check the caller believes in and nobody runs. The engine refuses `null`
 (`unsupported_request`), and the JavaScript wrappers refuse a request that holds an
@@ -133,7 +133,7 @@ take the host from their own configuration and refuse a request that tries to ca
   "provider": "aws-nitro",
   "hardware": "nitro",                      // tdx | sev-snp | nitro
   "binding": "fields",
-  "trust_anchors": "production",            // "custom" when the host replaced a pin for this hardware
+  "trust_anchors": "production",            // "custom" for host root overrides or a verified custom TPM anchor
   "checks": [
     { "name": "quote", "ok": true, "optional": false, "detail": "AWS Nitro signature chain verified up to the pinned root" },
     { "name": "no-debug", "ok": false, "optional": false, "detail": "a debug-mode enclave (PCR0 is zero): …" }
@@ -684,12 +684,15 @@ cover the guest OS image or UKI directly, evidence may include `evidence.tpm`:
 `base64:` prefix; `ak_cert` and each `cert_chain` entry are PEM or bare base64 DER. PCRs map
 quoted decimal indices to 64 hex digits (SHA-256, no `0x`).
 
-The engine runs `tpm` after `measurements` whenever a quote is supplied or the policy requires
-one. `required: true`, a nonempty `pcrs`, `require_event_log: true` or an
+The engine runs `tpm` after `measurements` whenever canonical evidence supplies a non-null
+`tpm` or the policy requires one. A null `evidence.tpm` counts as absent. Provider-specific
+formats such as `phala-dstack` do not supply a TPM quote even if an extra field names one. `required: true`, a nonempty `pcrs`, `require_event_log: true` or an
 `expected_pcr4_boot_digest` each requires a quote. Missing required evidence fails `tpm`.
 Either trust selector also requires a quote. `ak_spki_sha256` and `root_ca_pem` are mutually
 exclusive and mark a successful verdict as using custom trust. Null pins are invalid.
-A supplied quote is never optional:
+Null TPM policy fields produce `unsupported_request`. Conflicting anchors and boot digests
+without a final PCR 4 pin fail the `tpm` check (`attestation_rejected` on otherwise valid
+evidence). A supplied canonical quote is never optional:
 
 - `TPMS_ATTEST.qualifying_data` must equal `SHA-256(hardware_report_bytes)` (anti-splice binding).
 - `TPMT_SIGNATURE` (ECDSA P-256/SHA-256 or RSASSA/SHA-256) must verify under the AK certificate.

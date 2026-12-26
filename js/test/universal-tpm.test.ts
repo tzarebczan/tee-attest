@@ -28,6 +28,27 @@ it("verifies a browser-tee workload and measured boot together, including throug
   expect(await verify(request, { ...host, anchors: {} })).toMatchObject({ ok: false, trust_anchors: "production" });
 });
 
+it("delegates positional TPM fields in both canonical evidence and policy to the WASM engine", async () => {
+  const { request, host } = fixture();
+  const { provider, evidence, expect: wanted, policy } = request;
+  const positionalEvidence = [null, evidence.snp, null, null, null, evidence.workload_digest, evidence.tpm];
+  const positionalPolicy = [["UpToDate"], [], policy!.measurements, true, 60, {}, {}, policy!.tpm];
+  const { tpm: _tpm, ...noPolicy } = policy!;
+  const { tpm: _quote, ...noEvidence } = evidence;
+  for (const input of [
+    { request: [provider, positionalEvidence, wanted, noPolicy], host },
+    { request: [provider, noEvidence, wanted, positionalPolicy], host },
+    { request: [provider, positionalEvidence, wanted, positionalPolicy], host },
+  ]) {
+    for (const op of ["verify", "inspect"]) expect(await call(op, input)).toStrictEqual(wasm.call(op, input));
+  }
+  // A positional policy must supply max_age_seconds to reach tpm. That field is Nitro-only.
+  expect(await call("verify", { request: [provider, positionalEvidence, wanted, policy], host })).toMatchObject({ ok: true });
+  expect(await call("verify", { request: [provider, noEvidence, wanted, positionalPolicy], host })).toMatchObject({
+    result: "unsupported_request", error: { message: expect.stringContaining("max_age_seconds") },
+  });
+});
+
 it("protects the entire request, not just the TPM fields", async () => {
   const { request, host } = fixture();
   const { certs, ...snp } = request.evidence.snp!;
@@ -69,19 +90,25 @@ it("never treats a trust selector as proof of a quote, or accepts evidence witho
   expect(answer.checks.at(-1)).toMatchObject({ name: "tpm", ok: false, optional: false });
 });
 
-for (const mutation of ["no final PCR4", "conflicting anchors", "AK", "PCR", "UKI digest", "event log", "signature", "report binding"]) {
+for (const mutation of ["no final PCR4", "only PCR0", "conflicting anchors", "AK", "PCR", "UKI digest", "event log", "signature", "report binding"]) {
   it(`rejects a different ${mutation} without publishing verified TPM facts or a workload digest`, async () => {
     const { request, host } = fixture();
     const tpm = request.evidence.tpm!;
     const policy = request.policy!.tpm!;
     switch (mutation) {
       case "no final PCR4": delete policy.pcrs; break;
+      case "only PCR0": policy.pcrs = { "0": wrong }; break;
       case "conflicting anchors": policy.root_ca_pem = "invalid"; break;
       case "AK": policy.ak_spki_sha256 = wrong; break;
       case "PCR": policy.pcrs!["4"] = wrong; break;
       case "UKI digest": policy.expected_pcr4_boot_digest = wrong; break;
       case "event log": delete tpm.event_log; break;
-      case "signature": tpm.signature = "AAAA"; break;
+      case "signature": {
+        const bytes = Buffer.from(tpm.signature, "base64");
+        bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
+        tpm.signature = bytes.toString("base64");
+        break;
+      }
       case "report binding": {
         const bytes = Buffer.from(tpm.message, "base64");
         bytes[10] = bytes[10]! ^ 1;
@@ -99,7 +126,7 @@ for (const mutation of ["no final PCR4", "conflicting anchors", "AK", "PCR", "UK
 
 it("rejects lossy, unknown and optional TPM fields before they could weaken a policy", async () => {
   const { request, host } = fixture();
-  for (const tpm of [{ required: undefined }, { requred: true }, { ak_spki_sha256: null }, { root_ca_pem: null }, { expected_pcr4_boot_digest: null }]) {
+  for (const tpm of [null, { required: null }, { pcrs: null }, { pcrs: { "4": null } }, { require_event_log: null }, { required: undefined }, { requred: true }, { ak_spki_sha256: null }, { root_ca_pem: null }, { expected_pcr4_boot_digest: null }]) {
     const input = { request: { ...request, policy: { ...request.policy, tpm } }, host };
     expect(await call("verify", input)).toMatchObject({ ok: false, result: "unsupported_request" });
     expect(await call("inspect", input)).toMatchObject({ error: { code: "unsupported_request" } });

@@ -2314,6 +2314,25 @@ const nearCase = (role: string) => liveNear.cases.find((c: any) => c.role === ro
     host: snpHost,
     expect: { result: "attestation_rejected", checks: checks(`${SNP} tpm`, { fail: ["tpm"] }) },
   });
+  const badSignature = Buffer.from(boot.evidence.signature, "base64");
+  badSignature[badSignature.length - 1] = badSignature[badSignature.length - 1]! ^ 1;
+  const failTpm = { result: "attestation_rejected", checks: checks(`${SNP} tpm`, { fail: ["tpm"] }) } as const;
+  for (const [name, description, policy, quote] of [
+    ["ak-only", "An AK pin by itself requires the quote.", { ak_spki_sha256: boot.policy.ak_spki_sha256 }, undefined],
+    ["root-only", "A private root by itself requires the quote.", { root_ca_pem: "test" }, undefined],
+    ["event-only", "An event digest without a reviewed final PCR 4 value does not establish the boot chain.", { ...boot.policy, pcrs: {} }, boot.evidence],
+    ["two-anchors", "Direct AK and CA pin modes are mutually exclusive.", { ...boot.policy, root_ca_pem: "test" }, boot.evidence],
+    ["bad-signature", "A correctly encoded signature with a changed scalar does not authenticate the quote.", boot.policy, { ...boot.evidence, signature: badSignature.toString("base64") }],
+  ] as const) {
+    vector({ name: `browser-tee-snp-tpm-${name}`, description,
+      request: request({ evidence: { ...snp(snpGood), tpm: quote }, policy: { ...SNP_PIN, tpm: policy } }),
+      host: snpHost, expect: failTpm });
+  }
+  for (const field of ["ak_spki_sha256", "root_ca_pem", "expected_pcr4_boot_digest"]) {
+    vector({ name: `browser-tee-snp-tpm-null-${field}`, description: `An explicit null cannot remove ${field}.`,
+      request: request({ policy: { ...SNP_PIN, tpm: { [field]: null } } }),
+      host: snpHost, expect: { result: "unsupported_request" } });
+  }
   const ukiQuote = intelShaped.quote([[TD.reportData, bound], [TD.rtmr2, filled(48, 0)]]);
   vector({
     name: "browser-tee-tdx-uki",

@@ -546,6 +546,23 @@ mod tests {
     }
 
     #[test]
+    fn every_selection_must_quote_at_least_one_supported_pcr() {
+        // TPMS_ATTEST prefix: empty signer and qualifying data, zero clock and firmware.
+        let parse = |selection: &str| {
+            let mut message = hex::decode("ff544347801800000000").unwrap();
+            message.extend([0; 25]);
+            message.extend(hex::decode(selection).unwrap());
+            message.extend([0, 32]);
+            message.extend([0; 32]);
+            parse_tpms_attest_quote(&message)
+        };
+        assert_eq!(parse("00000001000b03100000").unwrap().pcr_indices, [4]);
+        for bad in ["00000000", "00000001000b03000000", "00000002000b03100000000b03000000", "00000001000b0410000001"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn unquoted_boot_events_are_not_reported() {
         let fixture: Tpm2Evidence = serde_json::from_str(include_str!("../../tests/fixtures/gcp-n2d-tpm2.json")).unwrap();
         let log = base64::engine::general_purpose::STANDARD.decode(fixture.event_log.unwrap()).unwrap();

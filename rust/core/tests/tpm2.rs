@@ -42,6 +42,12 @@ fn real_gcp_n2d_sev_snp_tpm2_quote_verifies_end_to_end() {
     let event_only = TpmPolicy { pcrs: Default::default(), ..bare_metal_policy.clone() };
     assert!(verify_tpm2_quote(&ev, REPORT_BYTES, NOW_UNIX_S, &event_only).is_err());
 
+    let root_policy = TpmPolicy {
+        root_ca_pem: Some(include_str!("../src/hardware/gcp-tpm-root-ca.pem").into()),
+        ..policy.clone()
+    };
+    assert_eq!(verify_tpm2_quote(&ev, REPORT_BYTES, NOW_UNIX_S, &root_policy).unwrap().trust_anchor, "custom");
+
     // Wrong report binding must fail closed (anti-splice).
     assert!(verify_tpm2_quote(&ev, b"different-snp-report", NOW_UNIX_S, &policy).is_err());
 
