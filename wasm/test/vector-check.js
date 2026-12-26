@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 const dir = new URL("../../spec/vectors/universal/", import.meta.url);
 
 /** Each file and the least number of vectors it must hold, so an emptied file cannot pass. */
-export const VECTOR_FILES = { "snp.json": 76, "nitro.json": 58, "tdx.json": 31, "bindings.json": 39, "providers.json": 44, "workload.json": 109 };
+export const VECTOR_FILES = { "snp.json": 76, "nitro.json": 58, "tdx.json": 31, "bindings.json": 39, "providers.json": 44, "workload.json": 132 };
 
 export function loadVectors(file) {
   const { vectors } = JSON.parse(readFileSync(new URL(file, dir), "utf8"));

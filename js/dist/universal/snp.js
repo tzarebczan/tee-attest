@@ -3,6 +3,7 @@
 // A report is 1184 bytes signed with ECDSA P-384 by the chip's VCEK or the cloud's VLEK. That
 // key's certificate is signed by AMD's intermediate (ASK), which is signed by AMD's root (ARK).
 // The root is pinned by its key; everything else comes with the request and is verified.
+import { DerError, Reader, TAG } from "./der.js";
 import { compareBytes, equalBytes, hexEncode, pemCertificates } from "./encoding.js";
 import { malformed, rejected, unavailable } from "./hardware.js";
 import { VerifyError } from "./model.js";
@@ -143,6 +144,21 @@ function leafKind(cert) {
     if (cert.extension(OID_CSP_ID))
         return "vlek";
     return undefined;
+}
+/** AMD 58369, table 9. Read only from the leaf that verified the report. */
+function vlekCspId(leaf) {
+    const reader = new Reader(leaf.extension(OID_CSP_ID) ?? new Uint8Array());
+    try {
+        const value = reader.value(reader.take(TAG.ia5String));
+        reader.finish();
+        if (value.length && value.every((byte) => byte <= 0x7f))
+            return new TextDecoder().decode(value);
+    }
+    catch (error) {
+        if (!(error instanceof DerError))
+            throw error;
+    }
+    throw rejected("the VLEK certificate has no readable CSP ID");
 }
 // A repeated copy of one issuer cannot supply both the intermediate and the root.
 function incompleteChain(rsa) {
@@ -336,6 +352,8 @@ export async function verify(evidence, host) {
     checkLeafMatches(chain.leaf, report, signer, reportedTcb);
     const facts = summary(report, chain.product);
     facts.signer = signer;
+    if (signer === "vlek")
+        facts.csp_id = vlekCspId(chain.leaf);
     const productName = chain.leaf.extension(OID_PRODUCT_NAME);
     const name = productName ? derText(productName) : undefined;
     if (name !== undefined)

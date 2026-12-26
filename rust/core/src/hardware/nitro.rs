@@ -85,6 +85,10 @@ fn parse(bytes: &[u8]) -> Result<Document, String> {
         Some(Cbor::Uint(t)) if *t > 0 => *t,
         _ => return Err("timestamp is missing or zero".into()),
     };
+    // NitroTPM shares the AWS root but its PCRs describe the parent VM.
+    if doc.get("nitrotpm_pcrs").is_some() {
+        return Err("NitroTPM documents cannot establish Nitro enclave measurements".into());
+    }
     let mut pcrs = BTreeMap::new();
     match doc.get("pcrs") {
         Some(Cbor::Map(entries)) if !entries.is_empty() && entries.len() <= 32 => {

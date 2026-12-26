@@ -84,6 +84,9 @@ const outcome = (check) => (check.ok ? "pass" : check.optional ? "optional" : "f
  */
 export async function receiptPayload({ verdict, request, verifiedAt, issuer, issuedAt }) {
   const evidence = isObject(request) ? request.evidence : undefined;
+  const ok = verdict.ok === true && verdict.result === "ok";
+  // A VLEK identifies the signing provider. Keep it separate from image measurements.
+  const cspId = ok && verdict.hardware === "sev-snp" && verdict.facts?.signer === "vlek" ? verdict.facts.csp_id : undefined;
   return {
     iss: issuer,
     iat: issuedAt,
@@ -92,12 +95,13 @@ export async function receiptPayload({ verdict, request, verifiedAt, issuer, iss
     hardware: verdict.hardware ?? null,
     binding: verdict.binding ?? null,
     trust_anchors: verdict.trust_anchors ?? null,
-    ok: verdict.ok === true && verdict.result === "ok",
+    ok,
     result: verdict.result,
     checks: (verdict.checks ?? []).map((check) => [check.name, outcome(check)]),
     measurements: verdict.measurements ?? {},
+    ...(typeof cspId === "string" && cspId.length > 0 ? { csp_id: cspId } : {}),
     // Only what the engine verified: a digest the request or the evidence merely names is not here.
-    workload_digest: verdict.ok === true ? (verdict.workload_digest ?? null) : null,
+    workload_digest: ok ? (verdict.workload_digest ?? null) : null,
     expect: isObject(request) && isObject(request.expect) ? request.expect : {},
     evidence_sha256: await sha256Hex(utf8(canonicalJson(evidence ?? null))),
     request_sha256: await sha256Hex(utf8(canonicalJson(request ?? null))),

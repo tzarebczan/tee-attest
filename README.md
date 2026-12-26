@@ -48,9 +48,13 @@ collateral, policy and the time go in, a verdict with every check comes out.
 | [`python/`](python/README.md), [`go/universal`](go/README.md) | `tee_attest.universal` (on `wasmtime`) and the Go module `go/universal` (on `wazero`, no cgo): hosts of the same WebAssembly module | hosts of the engine |
 
 Providers, as adapters over the same engine: `near`, `venice`, `phala-dstack`, `gcp-cvm`
-(TDX and SEV-SNP), `aws-nitro`, `tank`, `sandbox`, `custom`, and any a host registers as
+(TDX and SEV-SNP), `aws-nitro`, `tank`, `sandbox`, `browser-tee`, `custom`, and any a host registers as
 data. [`spec/PROVIDERS.md`](spec/PROVIDERS.md) says which were tested with genuine evidence
 and which only with synthetic evidence so far.
+
+For [browser-tee on AWS](spec/UNIVERSAL.md#85-browser-tee-on-aws), use the same
+`workload/v1` binding for EC2 SEV-SNP and Nitro Enclaves. The AWS browser cases have
+offline coverage only. A firmware measurement alone cannot identify the browser.
 
 ```js
 import { Engine } from "@tzarebczan/tee-attest-wasm";

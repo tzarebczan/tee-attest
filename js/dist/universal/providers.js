@@ -329,7 +329,7 @@ const browserTee = canonicalAdapter({
     gaps: [
         "The guest itself writes the workload digest into its report data. It is worth what the pinned boot chain is worth: when the measurements do not cover the root filesystem (dm-verity with its root hash in the measured kernel command line), whoever can change the disk can claim any digest.",
         "On Google Cloud SEV-SNP the launch measurement covers firmware only. Pin the boot chain separately; the Shielded VM vTPM adds trust in Google.",
-        "Live workload/v1 checks cover browser-tee v023 on GCP C3 and N2D, not a live Nitro browser.",
+        "Live workload/v1 checks cover browser-tee v023 on GCP C3 and N2D. AWS has offline coverage only. EC2 firmware and a VLEK signer alone cannot identify the browser. NitroTPM cannot replace an NSM document.",
     ],
     builtin: true,
 });

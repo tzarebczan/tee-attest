@@ -160,8 +160,12 @@ With a key configured, `POST /v1/verify` with `"receipt": true` adds a compact J
 `typ` `tee-attest-receipt+jws`, `kid` the RFC 7638 thumbprint) over:
 
 `iss`, `iat`, `engine`, `provider`, `hardware`, `binding`, `trust_anchors`, `ok`, `result`,
-`checks` (name, ok, optional), `measurements`, `expect`, `evidence_sha256`, `request_sha256`,
+`checks` (name and outcome), `measurements`, `workload_digest`, `expect`, `evidence_sha256`, `request_sha256`,
 `verified_at`.
+
+Passing SEV-SNP VLEK receipts also carry `csp_id`, the provider ID from the authenticated
+leaf certificate. It identifies the signer only. If placement relies on it, compare the signed
+value to a reviewed pin and refuse a missing field. See [AWS browser evidence](../spec/UNIVERSAL.md#85-browser-tee-on-aws).
 
 Read this before relying on one:
 

@@ -72,6 +72,8 @@ function parse(bytes: Uint8Array): Document {
   const timestamp = get(doc, "timestamp");
   if (timestamp?.kind !== "uint" || timestamp.value === 0n) throw malformed("timestamp is missing or zero");
 
+  // NitroTPM shares the AWS root but its PCRs describe the parent VM.
+  if (get(doc, "nitrotpm_pcrs") !== undefined) throw malformed("NitroTPM documents cannot establish Nitro enclave measurements");
   const pcrEntries = get(doc, "pcrs");
   if (pcrEntries?.kind !== "map" || pcrEntries.value.length === 0 || pcrEntries.value.length > 32) throw malformed("pcrs is missing, empty or has more than 32 entries");
   const pcrs = new Map<number, Uint8Array>();

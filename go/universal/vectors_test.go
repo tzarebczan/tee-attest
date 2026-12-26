@@ -25,7 +25,7 @@ const (
 var vectorFiles = []struct {
 	name    string
 	atLeast int
-}{{"snp.json", 74}, {"nitro.json", 58}, {"tdx.json", 31}, {"bindings.json", 39}, {"providers.json", 42}, {"workload.json", 106}}
+}{{"snp.json", 74}, {"nitro.json", 58}, {"tdx.json", 31}, {"bindings.json", 39}, {"providers.json", 42}, {"workload.json", 132}}
 
 var errorResults = []string{"evidence_malformed", "unsupported_request", "verifier_unavailable"}
 

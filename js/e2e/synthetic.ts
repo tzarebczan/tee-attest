@@ -175,9 +175,9 @@ export function vcekCertificate(issuer: Issuer, product: Product, tcb: Tcb, hwId
 }
 
 /** A VLEK certificate: no chip id, a cloud provider id instead. */
-export function vlekCertificate(issuer: Issuer, product: Product, tcb: Tcb, validity: Validity) {
+export function vlekCertificate(issuer: Issuer, product: Product, tcb: Tcb, validity: Validity, cspId = "synthetic-csp") {
   const keys = p384Key();
-  const der = certificate({ serial: 0, issuer, subject: amdName("SEV-VLEK"), publicKey: keys.publicKey, ...validity, extensions: [...splExtensions(product, tcb), { oid: `${AMD}.5`, value: ia5("synthetic-csp") }] });
+  const der = certificate({ serial: 0, issuer, subject: amdName("SEV-VLEK"), publicKey: keys.publicKey, ...validity, extensions: [...splExtensions(product, tcb), { oid: `${AMD}.5`, value: ia5(cspId) }] });
   return { key: keys.privateKey, publicKey: keys.publicKey, der };
 }
 

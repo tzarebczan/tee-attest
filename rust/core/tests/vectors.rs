@@ -129,7 +129,7 @@ fn provider_vectors() {
 
 #[test]
 fn workload_vectors() {
-    run("workload.json", 106);
+    run("workload.json", 132);
 }
 
 /// The harness itself: a vector whose expectation is wrong must be reported, or a green run

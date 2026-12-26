@@ -4,6 +4,7 @@
 // key's certificate is signed by AMD's intermediate (ASK), which is signed by AMD's root (ARK).
 // The root is pinned by its key; everything else comes with the request and is verified.
 
+import { DerError, Reader, TAG } from "./der.ts";
 import { compareBytes, equalBytes, hexEncode, pemCertificates } from "./encoding.ts";
 import { type HardwareEvidence, type HardwareFacts, type Inspection, malformed, rejected, unavailable } from "./hardware.ts";
 import { type Host, type SnpTcb, VerifyError } from "./model.ts";
@@ -144,6 +145,19 @@ function leafKind(cert: Cert): Signer | undefined {
   if (cert.extension(OID_HWID)) return "vcek";
   if (cert.extension(OID_CSP_ID)) return "vlek";
   return undefined;
+}
+
+/** AMD 58369, table 9. Read only from the leaf that verified the report. */
+function vlekCspId(leaf: Cert): string {
+  const reader = new Reader(leaf.extension(OID_CSP_ID) ?? new Uint8Array());
+  try {
+    const value = reader.value(reader.take(TAG.ia5String));
+    reader.finish();
+    if (value.length && value.every((byte) => byte <= 0x7f)) return new TextDecoder().decode(value);
+  } catch (error) {
+    if (!(error instanceof DerError)) throw error;
+  }
+  throw rejected("the VLEK certificate has no readable CSP ID");
 }
 
 interface Chain {
@@ -336,6 +350,7 @@ export async function verify(evidence: HardwareEvidence, host: Host): Promise<Ha
 
   const facts = summary(report, chain.product);
   facts.signer = signer;
+  if (signer === "vlek") facts.csp_id = vlekCspId(chain.leaf);
   const productName = chain.leaf.extension(OID_PRODUCT_NAME);
   const name = productName ? derText(productName) : undefined;
   if (name !== undefined) facts.product_name = name;
